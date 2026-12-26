@@ -11,11 +11,32 @@
 - **後端安全代理（免設 CORS）**：支援區網 LAN、Tailscale VPN、Cloudflare Tunnel（含 Access Service Token / Bearer / Basic / Custom Header），並內建選用式 App 存取密碼保護。
 - **作品集與一鍵重製 (Remix)**：自動保存所有生成紀錄、完整參數與種子碼，支援圖片/影片播放、收藏、搜尋、下載原檔、一鍵套用歷史參數重新生成，以及將圖片一鍵送入「圖生圖」或「圖生影片」。
 - **多主機切換與 GPU/VRAM 監控**：隨時監看家裡顯示卡 VRAM 佔用與佇列狀態，並內建 **體驗模擬器 (Demo GPU)** 讓你在連上真機前就能完整試用。
-- **PWA 支援**：手機瀏覽器開啟後可直接「加入主畫面」，像原生 App 一樣全螢幕使用。
+- **PWA 與原生 Android APK 支援**：除了瀏覽器 PWA，也支援直接編譯為獨立 Android APK，免架設 Node 後端即可由手機直連家裡 ComfyUI，並具備完成推播通知、一鍵存到手機/系統分享、相機直拍圖生圖/圖生影片、完整佇列管理、同步家裡 PC 紀錄、一鍵釋放 VRAM、常用提示詞快捷標籤與區網自動掃描功能。
 
 ---
 
-## 快速啟動
+## Android APK 直接安裝（免架設後端）
+
+直接前往本專案的 **[GitHub Releases](https://github.com/wahaha232/comfy-studio/releases)** 下載最新版的 `ComfyStudio.apk` 安裝至 Android 手機：
+
+1. 家裡 PC 啟動 ComfyUI 時加上 `--listen 0.0.0.0`（例如 `python main.py --listen 0.0.0.0 --port 8188`）。
+2. 開啟手機上的 **ComfyStudio** → 進入 **「主機設定」**，可直接使用 **「區網自動偵測 ComfyUI」** 掃描同 Wi-Fi 主機，或手動填入區網 IP / Tailscale IP（`http://100.xx.xx.xx:8188`）。
+3. 即可直接從手機下指令生圖/生影片，並透過 WebSocket 即時追蹤進度與潛空間預覽！
+
+### 自行編譯 Android APK
+
+```bash
+cd client
+npm install
+npm run build
+npx cap sync android
+cd android
+./gradlew assembleDebug
+```
+
+---
+
+## 快速啟動（網頁 / 後端代理模式）
 
 ### 方式一：本機 Node.js（Node 20+ / 22）
 

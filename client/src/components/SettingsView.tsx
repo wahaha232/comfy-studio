@@ -4,9 +4,11 @@ import {
   Cpu,
   Edit3,
   KeyRound,
+  ListOrdered,
   Monitor,
   Moon,
   Plus,
+  Radar,
   RefreshCw,
   Server,
   Shield,
@@ -14,9 +16,10 @@ import {
   Trash2,
   Wifi,
   X,
+  Zap,
 } from 'lucide-react';
 import { api, attachDialogLightDismissFallback } from '../api';
-import type { ColorSchemePref, ComfyServer, SystemStats } from '../types';
+import type { ColorSchemePref, ComfyServer, DiscoveredHost, QueueJobItem, SystemStats } from '../types';
 
 interface SettingsViewProps {
   servers: ComfyServer[];
@@ -78,7 +81,103 @@ export function SettingsView({
   const [newPassword, setNewPassword] = useState('');
   const [savingPass, setSavingPass] = useState(false);
 
+  // Free VRAM & Queue Manager state
+  const [freeingVram, setFreeingVram] = useState(false);
+  const [queueRunning, setQueueRunning] = useState<QueueJobItem[]>([]);
+  const [queuePending, setQueuePending] = useState<QueueJobItem[]>([]);
+  const [queueLoading, setQueueLoading] = useState(false);
+
+  // LAN Scanner state
+  const [subnet, setSubnet] = useState('192.168.1');
+  const [scanPort, setScanPort] = useState(8188);
+  const [scanning, setScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState({ scanned: 0, total: 254 });
+  const [discovered, setDiscovered] = useState<DiscoveredHost[]>([]);
+
   const editorDialogRef = useRef<HTMLDialogElement>(null);
+
+  const loadQueueDetails = async () => {
+    if (!activeServerId) return;
+    setQueueLoading(true);
+    try {
+      const q = await api.getQueueDetails(activeServerId);
+      setQueueRunning(q.running || []);
+      setQueuePending(q.pending || []);
+    } catch {
+      // ignore
+    } finally {
+      setQueueLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadQueueDetails();
+  }, [activeServerId, stats?.queueRunning, stats?.queuePending]);
+
+  const handleFreeVram = async () => {
+    if (!activeServerId) return;
+    setFreeingVram(true);
+    try {
+      await api.freeMemory(activeServerId, true);
+      onRefreshStats();
+      onNotify('已通知家裡 ComfyUI 卸載模型並釋放 VRAM！');
+    } catch (err: any) {
+      onNotify(err?.message || '釋放 VRAM 失敗', true);
+    } finally {
+      setFreeingVram(false);
+    }
+  };
+
+  const handleDeleteQueueJob = async (promptId: string) => {
+    if (!activeServerId) return;
+    try {
+      await api.deleteQueueItem(activeServerId, promptId);
+      await loadQueueDetails();
+      onRefreshStats();
+      onNotify('已取消該排隊任務');
+    } catch (err: any) {
+      onNotify(err?.message || '取消任務失敗', true);
+    }
+  };
+
+  const handleScanLan = async () => {
+    if (scanning) return;
+    setScanning(true);
+    setDiscovered([]);
+    setScanProgress({ scanned: 0, total: 254 });
+    try {
+      const found = await api.scanLanForComfy(subnet, scanPort, (scanned, total, hosts) => {
+        setScanProgress({ scanned, total });
+        setDiscovered(hosts);
+      });
+      if (found.length === 0) {
+        onNotify(`掃描 ${subnet}.1-254:${scanPort} 未發現 ComfyUI，請確認已加 --listen 0.0.0.0`, true);
+      } else {
+        onNotify(`在區網找到 ${found.length} 台 ComfyUI 主機！`);
+      }
+    } catch (err: any) {
+      onNotify(err?.message || '掃描失敗', true);
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleAddDiscovered = async (host: DiscoveredHost) => {
+    try {
+      const res = await api.createServer({
+        name: `區網 PC (${host.ip})`,
+        url: host.url,
+        authType: 'none',
+        notes: `${host.gpuName}${host.vramTotalGb ? ` · ${host.vramTotalGb}GB VRAM` : ''}`,
+        isDefault: true,
+      });
+      onServersChange(res.servers);
+      onSelectServer(res.server.id);
+      onNotify(`已加入並切換至 ${host.url}`);
+    } catch (err: any) {
+      onNotify(err?.message || '加入主機失敗', true);
+    }
+  };
 
   useEffect(() => {
     const dlg = editorDialogRef.current;
@@ -267,6 +366,79 @@ export function SettingsView({
               );
             })}
           </div>
+
+          {/* LAN Auto-Discovery Scanner */}
+          <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 6 }} className="composer-stack">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: '0.88rem' }}>
+                <Radar size={15} color="var(--accent)" /> 區網自動偵測 ComfyUI
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={scanning}
+                onClick={handleScanLan}
+              >
+                <Radar size={13} /> {scanning ? `掃描中 ${Math.round((scanProgress.scanned / scanProgress.total) * 100)}%` : '開始掃描'}
+              </button>
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input
+                className="input mono"
+                style={{ flex: 1 }}
+                value={subnet}
+                onChange={(e) => setSubnet(e.target.value)}
+                placeholder="192.168.1"
+                aria-label="區網網段"
+              />
+              <span className="muted mono">.1~254 :</span>
+              <input
+                type="number"
+                className="input mono"
+                style={{ width: 82 }}
+                value={scanPort}
+                onChange={(e) => setScanPort(Number(e.target.value) || 8188)}
+                aria-label="連接埠"
+              />
+            </div>
+            <div className="quick-chips" style={{ marginTop: 0 }}>
+              {['192.168.1', '192.168.0', '192.168.50', '192.168.31', '10.0.0'].map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  className={`chip ${subnet === s ? 'active' : ''}`}
+                  onClick={() => setSubnet(s)}
+                >
+                  {s}.x
+                </button>
+              ))}
+            </div>
+            {scanning && (
+              <progress className="native-progress" value={scanProgress.scanned} max={scanProgress.total} />
+            )}
+            {discovered.length > 0 && (
+              <div className="composer-stack" style={{ gap: 8 }}>
+                {discovered.map((host) => (
+                  <div key={host.url} className="telemetry-box" style={{ gap: 6 }}>
+                    <div className="telemetry-row">
+                      <strong className="mono">{host.url}</strong>
+                      <span className="tag tag-ok">{host.latencyMs}ms</span>
+                    </div>
+                    <div className="muted" style={{ fontSize: '0.78rem' }}>
+                      {host.gpuName}{host.vramTotalGb ? ` (${host.vramTotalGb}GB)` : ''} · {host.comfyuiVersion}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => handleAddDiscovered(host)}
+                    >
+                      <Plus size={13} /> 一鍵加入並切換使用
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </section>
 
         {/* Right Column: GPU Telemetry + Appearance + Security */}
@@ -319,18 +491,83 @@ export function SettingsView({
                     </strong>
                   </div>
                 </div>
-                {(stats.queuePending ?? 0) > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                   <button
                     type="button"
-                    className="btn btn-danger btn-sm"
-                    onClick={async () => {
-                      await api.clearQueue(activeServerId);
-                      onRefreshStats();
-                      onNotify('已清空待執行佇列');
-                    }}
+                    className="btn btn-sm"
+                    disabled={freeingVram}
+                    onClick={handleFreeVram}
                   >
-                    清空等待中的佇列
+                    <Zap size={14} /> {freeingVram ? '釋放中...' : '一鍵釋放 VRAM 顯存'}
                   </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={queueLoading}
+                    onClick={loadQueueDetails}
+                  >
+                    <ListOrdered size={14} /> {queueLoading ? '讀取佇列...' : '重新整理佇列'}
+                  </button>
+                  {(stats.queuePending ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={async () => {
+                        await api.clearQueue(activeServerId);
+                        await loadQueueDetails();
+                        onRefreshStats();
+                        onNotify('已清空待執行佇列');
+                      }}
+                    >
+                      清空等待佇列
+                    </button>
+                  )}
+                </div>
+
+                {/* Detailed Queue List */}
+                {(queueRunning.length > 0 || queuePending.length > 0) && (
+                  <div className="composer-stack" style={{ gap: 8, marginTop: 4 }}>
+                    <div className="muted" style={{ fontSize: '0.78rem', fontWeight: 600 }}>
+                      目前佇列任務 ({queueRunning.length} 執行中 · {queuePending.length} 排隊中)
+                    </div>
+                    {queueRunning.map((job) => (
+                      <div key={job.promptId} className="telemetry-box" style={{ gap: 4 }}>
+                        <div className="telemetry-row">
+                          <span className="tag tag-accent">執行中 #{job.number}</span>
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            style={{ padding: '2px 8px', fontSize: '0.74rem' }}
+                            onClick={async () => {
+                              await api.interrupt(activeServerId);
+                              await loadQueueDetails();
+                              onRefreshStats();
+                              onNotify('已中斷執行中的任務');
+                            }}
+                          >
+                            中斷
+                          </button>
+                        </div>
+                        <div className="muted" style={{ fontSize: '0.78rem' }}>{job.summary}</div>
+                      </div>
+                    ))}
+                    {queuePending.map((job) => (
+                      <div key={job.promptId} className="telemetry-box" style={{ gap: 4 }}>
+                        <div className="telemetry-row">
+                          <span className="tag">排隊中 #{job.number}</span>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ padding: '2px 8px', fontSize: '0.74rem' }}
+                            onClick={() => handleDeleteQueueJob(job.promptId)}
+                          >
+                            <X size={12} /> 取消
+                          </button>
+                        </div>
+                        <div className="muted" style={{ fontSize: '0.78rem' }}>{job.summary}</div>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
             ) : (

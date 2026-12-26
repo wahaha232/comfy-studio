@@ -8,7 +8,8 @@ import {
   Settings,
   Sparkles,
 } from 'lucide-react';
-import { api, applyColorScheme, getStoredColorScheme, wsEndpoint } from './api';
+import { api, applyColorScheme, getStoredColorScheme, isNativeApp, subscribeDirectRealtime, wsEndpoint } from './api';
+import { ensureNotificationPermission, sendJobNotification } from './native/nativeFeatures';
 import { StudioView } from './components/StudioView';
 import { WorkflowsView } from './components/WorkflowsView';
 import { GalleryView } from './components/GalleryView';
@@ -220,6 +221,8 @@ export default function App() {
     }
   }, [activeServerId]);
 
+  const activeServerUrl = servers.find((s) => s.id === activeServerId)?.url || '';
+
   useEffect(() => {
     if (!activeServerId || !authStatus?.authenticated) return;
     localStorage.setItem('comfystudio_active_server', activeServerId);
@@ -227,11 +230,72 @@ export default function App() {
     refreshModels();
     const interval = window.setInterval(refreshStats, 8000);
     return () => window.clearInterval(interval);
-  }, [activeServerId, authStatus?.authenticated, refreshStats, refreshModels]);
+  }, [activeServerId, activeServerUrl, authStatus?.authenticated, refreshStats, refreshModels]);
 
-  // Real-time WebSocket Bridge connection
+  // Real-time WebSocket connection (direct to ComfyUI in APK, or via WS bridge in web mode)
   useEffect(() => {
     if (!activeServerId || !authStatus?.authenticated) return;
+
+    const handleRealtimeMsg = (msg: any) => {
+      if (msg.type === 'bridge_status') {
+        setWsConnected(Boolean(msg.connected));
+      } else if (msg.type === 'queue_status') {
+        setQueueRemaining(Number(msg.queueRemaining || 0));
+      } else if (msg.type === 'execution_start') {
+        setLiveJob((prev) => ({
+          ...prev,
+          active: true,
+          promptId: msg.promptId || prev.promptId,
+          statusText: '家裡 PC 開始執行工作流...',
+          error: null,
+        }));
+      } else if (msg.type === 'executing') {
+        setLiveJob((prev) => ({
+          ...prev,
+          active: true,
+          nodeLabel: msg.nodeLabel || (msg.nodeId ? `執行節點 #${msg.nodeId}` : '處理中...'),
+        }));
+      } else if (msg.type === 'progress') {
+        setLiveJob((prev) => ({
+          ...prev,
+          active: true,
+          step: Number(msg.value || 0),
+          maxStep: Number(msg.max || 1),
+        }));
+      } else if (msg.type === 'preview' && msg.dataUrl) {
+        setLiveJob((prev) => ({
+          ...prev,
+          previewDataUrl: msg.dataUrl,
+        }));
+      } else if (msg.type === 'job_completed') {
+        setLiveJob(EMPTY_JOB);
+        if (msg.historyItem) {
+          setLatestResult(msg.historyItem);
+        }
+        loadHistory();
+        refreshStats();
+        const doneTitle = msg.historyItem?.mediaType === 'video' ? '影片渲染完成！' : '圖片生成完成！';
+        notify(doneTitle);
+        sendJobNotification(doneTitle, msg.historyItem?.prompt || '點擊查看最新生成的作品');
+      } else if (msg.type === 'job_error') {
+        setLiveJob({
+          ...EMPTY_JOB,
+          error: msg.message || 'ComfyUI 執行發生錯誤',
+        });
+        loadHistory();
+        notify(msg.message || '生成失敗', true);
+        sendJobNotification('ComfyUI 生成失敗', msg.message || '請檢查工作流或模型設定');
+      } else if (msg.type === 'job_cancelled') {
+        setLiveJob(EMPTY_JOB);
+        loadHistory();
+        notify('已中斷生成任務');
+      }
+    };
+
+    if (isNativeApp) {
+      return subscribeDirectRealtime(activeServerId, handleRealtimeMsg);
+    }
+
     let closedByCleanup = false;
     let reconnectTimer: number | null = null;
 
@@ -241,57 +305,7 @@ export default function App() {
 
       ws.onmessage = (event) => {
         try {
-          const msg = JSON.parse(event.data);
-          if (msg.type === 'bridge_status') {
-            setWsConnected(Boolean(msg.connected));
-          } else if (msg.type === 'queue_status') {
-            setQueueRemaining(Number(msg.queueRemaining || 0));
-          } else if (msg.type === 'execution_start') {
-            setLiveJob((prev) => ({
-              ...prev,
-              active: true,
-              promptId: msg.promptId || prev.promptId,
-              statusText: '家裡 PC 開始執行工作流...',
-              error: null,
-            }));
-          } else if (msg.type === 'executing') {
-            setLiveJob((prev) => ({
-              ...prev,
-              active: true,
-              nodeLabel: msg.nodeLabel || (msg.nodeId ? `執行節點 #${msg.nodeId}` : '處理中...'),
-            }));
-          } else if (msg.type === 'progress') {
-            setLiveJob((prev) => ({
-              ...prev,
-              active: true,
-              step: Number(msg.value || 0),
-              maxStep: Number(msg.max || 1),
-            }));
-          } else if (msg.type === 'preview' && msg.dataUrl) {
-            setLiveJob((prev) => ({
-              ...prev,
-              previewDataUrl: msg.dataUrl,
-            }));
-          } else if (msg.type === 'job_completed') {
-            setLiveJob(EMPTY_JOB);
-            if (msg.historyItem) {
-              setLatestResult(msg.historyItem);
-            }
-            loadHistory();
-            refreshStats();
-            notify(msg.historyItem?.mediaType === 'video' ? '影片渲染完成！' : '圖片生成完成！');
-          } else if (msg.type === 'job_error') {
-            setLiveJob({
-              ...EMPTY_JOB,
-              error: msg.message || 'ComfyUI 執行發生錯誤',
-            });
-            loadHistory();
-            notify(msg.message || '生成失敗', true);
-          } else if (msg.type === 'job_cancelled') {
-            setLiveJob(EMPTY_JOB);
-            loadHistory();
-            notify('已中斷生成任務');
-          }
+          handleRealtimeMsg(JSON.parse(event.data));
         } catch {
           // ignore malformed messages
         }
@@ -312,7 +326,7 @@ export default function App() {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [activeServerId, authStatus?.authenticated, loadHistory, refreshStats, notify]);
+  }, [activeServerId, activeServerUrl, authStatus?.authenticated, loadHistory, refreshStats, notify]);
 
   const handleGenerate = async () => {
     if (!activeServerId) return;
@@ -320,6 +334,8 @@ export default function App() {
       notify('請先輸入提示詞 (Prompt)', true);
       return;
     }
+
+    ensureNotificationPermission();
 
     setLiveJob({
       active: true,
@@ -621,6 +637,7 @@ export default function App() {
 
           {tab === 'gallery' && (
             <GalleryView
+              activeServerId={activeServerId}
               history={history}
               onRefreshHistory={loadHistory}
               onRemix={handleRemix}

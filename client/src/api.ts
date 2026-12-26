@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import type {
   BuiltinTemplate,
   ColorSchemePref,
@@ -9,6 +10,10 @@ import type {
   SystemStats,
   WorkflowField,
 } from './types';
+import { directApi, directMediaUrl, subscribeDirectRealtime } from './native/directComfy';
+
+export const isNativeApp = Capacitor.isNativePlatform();
+export { subscribeDirectRealtime };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -36,6 +41,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export function mediaUrl(serverId: string, media: Pick<OutputMedia, 'filename' | 'subfolder' | 'type'>, download = false) {
+  if (isNativeApp) {
+    return directMediaUrl(serverId, media);
+  }
   const qs = new URLSearchParams({
     serverId,
     filename: media.filename,
@@ -51,7 +59,7 @@ export function wsEndpoint(serverId: string) {
   return `${proto}//${window.location.host}/ws/comfy?serverId=${encodeURIComponent(serverId)}`;
 }
 
-export const api = {
+const webApi = {
   authStatus: () => request<{ enabled: boolean; authenticated: boolean; envLocked: boolean }>('/api/auth/status'),
   login: (password: string) =>
     request<{ ok: boolean; authenticated: boolean }>('/api/auth/login', {
@@ -159,7 +167,19 @@ export const api = {
     }),
   deleteHistory: (id: string) =>
     request<{ ok: boolean }>(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  freeMemory: async (_serverId: string, _unloadModels = true) => ({ ok: true }),
+  getQueueDetails: async (_serverId: string) => ({ running: [], pending: [] }),
+  deleteQueueItem: async (_serverId: string, _promptId: string) => ({ ok: true }),
+  syncComfyHistory: async (_serverId: string, _maxItems = 30) => ({ added: 0, items: [] }),
+  scanLanForComfy: async (
+    subnetPrefix: string,
+    port = 8188,
+    onProgress?: (scanned: number, total: number, found: any[]) => void
+  ) => directApi.scanLanForComfy(subnetPrefix, port, onProgress),
 };
+
+export const api = isNativeApp ? directApi : webApi;
 
 export function getStoredColorScheme(): ColorSchemePref {
   try {

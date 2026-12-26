@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Camera,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -12,13 +13,16 @@ import {
   Play,
   RefreshCw,
   Send,
+  Share2,
   Sparkles,
   Square,
   Upload,
   Wand2,
   X,
 } from 'lucide-react';
-import { api, attachDialogLightDismissFallback, mediaUrl } from '../api';
+import { api, attachDialogLightDismissFallback, isNativeApp, mediaUrl } from '../api';
+import { capturePhotoAsFile, saveMediaToDevice, shareMediaFile } from '../native/nativeFeatures';
+import { PromptToolkit } from './PromptToolkit';
 import type {
   BuiltinParams,
   BuiltinTemplateId,
@@ -106,9 +110,11 @@ export function StudioView({
 }: StudioViewProps) {
   const [showAdvanced, setShowAdvanced] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [savingMedia, setSavingMedia] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [selectedOutputIdx, setSelectedOutputIdx] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
   const lightboxRef = useRef<HTMLDialogElement>(null);
 
   const isVideoMode =
@@ -168,6 +174,48 @@ export function StudioView({
       onNotify(err.message || '圖片上傳失敗', true);
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handleCameraCapture = async (customFieldId?: string) => {
+    if (!isNativeApp) {
+      cameraInputRef.current?.click();
+      return;
+    }
+    try {
+      const file = await capturePhotoAsFile();
+      if (file) {
+        await handleFileUpload(file, customFieldId);
+      }
+    } catch (err: any) {
+      if (!String(err?.message || '').toLowerCase().includes('cancel')) {
+        onNotify(err?.message || '開啟相機失敗', true);
+      }
+    }
+  };
+
+  const handleSaveMedia = async (url: string, filename: string) => {
+    setSavingMedia(true);
+    try {
+      const savedPath = await saveMediaToDevice(url, filename);
+      onNotify(`已儲存至手機：${savedPath}`);
+    } catch (err: any) {
+      onNotify(err?.message || '儲存失敗', true);
+    } finally {
+      setSavingMedia(false);
+    }
+  };
+
+  const handleShareMedia = async (url: string, filename: string, prompt?: string) => {
+    setSavingMedia(true);
+    try {
+      await shareMediaFile(url, filename, prompt);
+    } catch (err: any) {
+      if (!String(err?.message || '').toLowerCase().includes('cancel')) {
+        onNotify(err?.message || '分享失敗', true);
+      }
+    } finally {
+      setSavingMedia(false);
     }
   };
 
@@ -273,16 +321,38 @@ export function StudioView({
                     <div className="field">
                       <label htmlFor="ref-image-upload">
                         <span>{templateId === 'img2vid' ? '首幀參考圖片 (Start Frame)' : '參考圖片 (Input Image)'}</span>
-                        {params.inputImage && (
+                        <span style={{ display: 'inline-flex', gap: 6 }}>
                           <button
                             type="button"
-                            className="btn btn-ghost btn-sm"
-                            onClick={() => setParams((p) => ({ ...p, inputImage: '', inputImagePreviewUrl: '' }))}
+                            className="btn btn-sm"
+                            disabled={uploading}
+                            onClick={() => handleCameraCapture()}
                           >
-                            <X size={13} /> 清除
+                            <Camera size={13} /> 相機直拍
                           </button>
-                        )}
+                          {params.inputImage && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => setParams((p) => ({ ...p, inputImage: '', inputImagePreviewUrl: '' }))}
+                            >
+                              <X size={13} /> 清除
+                            </button>
+                          )}
+                        </span>
                       </label>
+                      <input
+                        ref={cameraInputRef}
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        hidden
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) handleFileUpload(f);
+                          e.target.value = '';
+                        }}
+                      />
                       <div
                         className={`upload-zone ${dragOver ? 'drag-over' : ''}`}
                         onClick={() => fileInputRef.current?.click()}
@@ -366,6 +436,18 @@ export function StudioView({
                         </button>
                       ))}
                     </div>
+                    <PromptToolkit
+                      currentPrompt={params.prompt}
+                      onAppendTag={(tag) =>
+                        setParams((p) => ({
+                          ...p,
+                          prompt: p.prompt.trim() ? `${p.prompt.trim()}, ${tag}` : tag,
+                        }))
+                      }
+                      onApplyPrompt={(text) => setParams((p) => ({ ...p, prompt: text }))}
+                      onApplyNegative={(neg) => setParams((p) => ({ ...p, negativePrompt: neg }))}
+                      onNotify={onNotify}
+                    />
                   </div>
 
                   {/* Primary Action CTA */}
@@ -1025,15 +1107,24 @@ export function StudioView({
           )}
 
           {/* Post-generation Quick Actions */}
-          {currentMedia && latestResult && (
+          {currentMedia && latestResult && currentMediaUrl && (
             <div className="stage-actions">
-              <a
-                className="btn btn-sm"
-                href={mediaUrl(latestResult.serverId, currentMedia, true)}
-                download={currentMedia.filename}
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={savingMedia}
+                onClick={() => handleSaveMedia(currentMediaUrl, currentMedia.filename)}
               >
-                <Download size={14} /> 下載原檔
-              </a>
+                <Download size={14} /> {savingMedia ? '處理中...' : '存到手機'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={savingMedia}
+                onClick={() => handleShareMedia(currentMediaUrl, currentMedia.filename, latestResult.prompt)}
+              >
+                <Share2 size={14} /> 分享
+              </button>
               <button
                 type="button"
                 className="btn btn-sm"

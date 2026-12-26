@@ -5,26 +5,32 @@ import {
   Film,
   Heart,
   Image as ImageIcon,
+  RefreshCw,
   RotateCcw,
   Search,
+  Share2,
   Trash2,
   X,
 } from 'lucide-react';
 import { api, attachDialogLightDismissFallback, mediaUrl } from '../api';
+import { saveMediaToDevice, shareMediaFile } from '../native/nativeFeatures';
 import type { HistoryItem } from '../types';
 
 interface GalleryViewProps {
+  activeServerId: string;
   history: HistoryItem[];
   onRefreshHistory: () => void;
   onRemix: (item: HistoryItem) => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
-export function GalleryView({ history, onRefreshHistory, onRemix, onNotify }: GalleryViewProps) {
+export function GalleryView({ activeServerId, history, onRefreshHistory, onRemix, onNotify }: GalleryViewProps) {
   const [query, setQuery] = useState('');
   const [mediaFilter, setMediaFilter] = useState<'all' | 'image' | 'video'>('all');
   const [onlyFav, setOnlyFav] = useState(false);
   const [selected, setSelected] = useState<HistoryItem | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [savingMedia, setSavingMedia] = useState(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
@@ -75,6 +81,47 @@ export function GalleryView({ history, onRefreshHistory, onRemix, onNotify }: Ga
     }
   };
 
+  const handleSyncPcHistory = async () => {
+    if (!activeServerId) return;
+    setSyncing(true);
+    try {
+      const res = await api.syncComfyHistory(activeServerId, 30);
+      onRefreshHistory();
+      onNotify(res.added > 0 ? `已從家裡 ComfyUI 同步 ${res.added} 筆新作品！` : '目前已是最新紀錄，沒有新增作品');
+    } catch (err: any) {
+      onNotify(err?.message || '同步家裡紀錄失敗', true);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleSaveSelected = async () => {
+    if (!selectedMedia || !selectedMediaUrl) return;
+    setSavingMedia(true);
+    try {
+      const savedPath = await saveMediaToDevice(selectedMediaUrl, selectedMedia.filename);
+      onNotify(`已儲存至手機：${savedPath}`);
+    } catch (err: any) {
+      onNotify(err?.message || '儲存失敗', true);
+    } finally {
+      setSavingMedia(false);
+    }
+  };
+
+  const handleShareSelected = async () => {
+    if (!selectedMedia || !selectedMediaUrl) return;
+    setSavingMedia(true);
+    try {
+      await shareMediaFile(selectedMediaUrl, selectedMedia.filename, selected?.prompt);
+    } catch (err: any) {
+      if (!String(err?.message || '').toLowerCase().includes('cancel')) {
+        onNotify(err?.message || '分享失敗', true);
+      }
+    } finally {
+      setSavingMedia(false);
+    }
+  };
+
   const selectedMedia = selected?.outputs?.[0] || null;
   const selectedMediaUrl = selected && selectedMedia ? mediaUrl(selected.serverId, selectedMedia) : null;
 
@@ -109,6 +156,14 @@ export function GalleryView({ history, onRefreshHistory, onRemix, onNotify }: Ga
             onClick={() => setOnlyFav((v) => !v)}
           >
             <Heart size={12} style={{ marginRight: 4, verticalAlign: '-1px' }} /> 收藏
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={syncing || !activeServerId}
+            onClick={handleSyncPcHistory}
+          >
+            <RefreshCw size={13} /> {syncing ? '同步中...' : '同步家裡 PC 紀錄'}
           </button>
         </div>
       </div>
@@ -281,13 +336,24 @@ export function GalleryView({ history, onRefreshHistory, onRemix, onNotify }: Ga
                   </button>
 
                   {selectedMedia && (
-                    <a
-                      className="btn btn-sm"
-                      href={mediaUrl(selected.serverId, selectedMedia, true)}
-                      download={selectedMedia.filename}
-                    >
-                      <Download size={14} /> 下載原檔
-                    </a>
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={savingMedia}
+                        onClick={handleSaveSelected}
+                      >
+                        <Download size={14} /> {savingMedia ? '儲存中...' : '存到手機'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={savingMedia}
+                        onClick={handleShareSelected}
+                      >
+                        <Share2 size={14} /> 分享
+                      </button>
+                    </>
                   )}
 
                   <button type="button" className="btn btn-sm" onClick={() => handleFavorite(selected)}>

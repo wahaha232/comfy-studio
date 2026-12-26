@@ -160,3 +160,19 @@ export interface BuiltinParams {
   inputImage: string;
   inputImagePreviewUrl: string;
 }
+
+export interface QueueJobItem {
+  promptId: string;
+  number: number;
+  status: 'running' | 'pending';
+  summary: string;
+}
+
+export interface DiscoveredHost {
+  url: string;
+  ip: string;
+  latencyMs: number;
+  comfyuiVersion: string;
+  gpuName: string;
+  vramTotalGb: number | null;
+}
