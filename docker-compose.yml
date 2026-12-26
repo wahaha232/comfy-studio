@@ -1,0 +1,17 @@
+services:
+  comfy-studio:
+    build: .
+    container_name: comfy-studio
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      - PORT=3001
+      - DATA_DIR=/app/data
+      # 若 ComfyUI 跑在同一台主機，可用 host.docker.internal:8188
+      # - COMFYUI_DEFAULT_URL=http://host.docker.internal:8188
+      # - APP_PASSWORD=change-me
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data

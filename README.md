@@ -1,0 +1,65 @@
+# ComfyStudio — 遠端串接家裡 ComfyUI 的圖片 / 影片製作 App (PWA)
+
+透過手機或電腦瀏覽器直接輸入提示詞，即時控制家裡 PC 上的 **ComfyUI** 開始製作高畫質圖片與 AI 影片。
+
+## 核心特色
+
+- **直接輸入提示詞即生成**：開啟 App 即可在「創作工作室」選擇 **文生圖 / 圖生圖 / 文生影片 / 圖生影片**，輸入提示詞送出，家裡 PC 立刻開工。
+- **自訂 ComfyUI API Workflow 匯入**：支援匯入任何 ComfyUI `Save (API Format)` JSON，系統自動解析正向/負向提示詞、圖片上傳欄位、模型下拉選單、尺寸與種子碼，轉換為手機觸控友好的表單。
+- **WebSocket 即時進度與潛空間預覽**：透過後端 WebSocket 橋接，即時顯示目前執行節點、採樣步數進度條、即時預覽畫面與佇列數，隨時可中斷任務。
+- **自動讀取家裡已安裝模型**：自動查詢 ComfyUI `/object_info`，動態填入 Checkpoint、UNET、LoRA、VAE、CLIP、Sampler 與 Scheduler 清單。
+- **後端安全代理（免設 CORS）**：支援區網 LAN、Tailscale VPN、Cloudflare Tunnel（含 Access Service Token / Bearer / Basic / Custom Header），並內建選用式 App 存取密碼保護。
+- **作品集與一鍵重製 (Remix)**：自動保存所有生成紀錄、完整參數與種子碼，支援圖片/影片播放、收藏、搜尋、下載原檔、一鍵套用歷史參數重新生成，以及將圖片一鍵送入「圖生圖」或「圖生影片」。
+- **多主機切換與 GPU/VRAM 監控**：隨時監看家裡顯示卡 VRAM 佔用與佇列狀態，並內建 **體驗模擬器 (Demo GPU)** 讓你在連上真機前就能完整試用。
+- **PWA 支援**：手機瀏覽器開啟後可直接「加入主畫面」，像原生 App 一樣全螢幕使用。
+
+---
+
+## 快速啟動
+
+### 方式一：本機 Node.js（Node 20+ / 22）
+
+```bash
+# 1. 安裝所有相依套件
+npm run install:all
+
+# 2. 開發模式（同時啟動後端 API :3001 與前端 Vite :5173）
+npm run dev
+
+# 或編譯後以單一伺服器啟動（正式模式，打開 http://localhost:3001）
+npm run build
+npm start
+```
+
+### 方式二：Docker Compose（適合家裡 PC / NAS 24 小時運行）
+
+```bash
+docker compose up -d --build
+```
+
+啟動後於區網手機瀏覽器開啟 `http://<家裡PC或NAS的IP>:3001` 即可使用。
+
+---
+
+## 連線家裡 ComfyUI 設定教學
+
+### 1. 家裡 PC 啟動 ComfyUI
+編輯啟動腳本（如 `run_nvidia_gpu.bat`），加上 `--listen 0.0.0.0`：
+
+```bash
+python main.py --listen 0.0.0.0 --port 8188
+```
+
+接著到 ComfyStudio 的 **「家裡主機與設定」** 填入 `http://<家裡PC區網IP>:8188` 並點擊 **「測試連線」**。
+
+### 2. 人在外面用 5G 手機連回家（推薦：Tailscale）
+1. 在家裡 PC 與手機安裝免費的 [Tailscale](https://tailscale.com/) 並登入同帳號。
+2. 直接將主機網址設為家裡 PC 的 Tailscale IP（例如 `http://100.xx.xx.xx:8188`），無須開路由器連接埠即可加密直連。
+
+### 3. 綁定自有網域（Cloudflare Tunnel）
+若使用 `cloudflared tunnel` 暴露 ComfyUI，可在新增主機時填入 Bearer Token 或 **Cloudflare Access Service Token**（`CF-Access-Client-Id` 與 `CF-Access-Client-Secret`），並於「外網安全存取密碼」設定登入密碼。
+
+### 4. 如何匯入自己的 ComfyUI 工作流？
+1. 在 ComfyUI 網頁版開啟右上角設定 -> 勾選 **Enable Dev mode Options（開發者模式）**。
+2. 點擊 **Save (API Format)** 下載 `.json`。
+3. 進入 ComfyStudio 的 **「Workflow 工作流」** 頁面拖曳上傳，勾選想在手機上調整的欄位後儲存即可！
