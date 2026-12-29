@@ -27,16 +27,19 @@ def fail(message):
 
 
 def wait_for(text, seconds=60, scroll=False):
+    w, h = map(int, re.findall(r"(\d+)x(\d+)", adb("shell", "wm", "size"))[-1])
     end = time.time() + seconds
     while time.time() < end:
         for node in re.findall(r"<node [^>]*>", screen()):
             label = " ".join(re.findall(r' (?:text|content-desc)="([^"]*)"', node))
             x1, y1, x2, y2 = map(int, re.search(r'bounds="\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]"', node).groups())
-            if text in label and x2 > x1 and y2 > y1:
+            # 捲動內容要避開底部導覽列，否則會點到導覽按鈕
+            visible = y1 > h * 0.1 and y2 < h * 0.84 if scroll else y2 <= h
+            if text in label and x2 > x1 and y2 > y1 and visible:
                 print("OK", text, flush=True)
                 return (x1 + x2) // 2, (y1 + y2) // 2
         if scroll:
-            adb("shell", "input", "swipe", "500", "1500", "500", "900", "300")
+            adb("shell", "input", "swipe", *(str(int(v)) for v in (w * 0.95, h * 0.7, w * 0.95, h * 0.4, 500)))
     fail(f"畫面上找不到：{text}")
 
 
@@ -50,7 +53,7 @@ adb("shell", "pm", "grant", "com.comfystudio.app", "android.permission.POST_NOTI
 adb("shell", "am", "start", "-W", "-n", "com.comfystudio.app/.MainActivity")
 wait_for("文生圖", 90)
 tap(wait_for("主機設定"))
-wait_for("ComfyUI 版本", scroll=True)  # 原生 GET /system_stats 成功才會出現
+wait_for("ComfyUI 版本", 120, scroll=True)  # 原生 GET /system_stats 成功才會出現
 tap(wait_for("一鍵釋放 VRAM", scroll=True))
 wait_for("已通知家裡 ComfyUI", 20)  # 原生 POST /free 成功才會出現
 if not adb("shell", "pidof", "com.comfystudio.app").strip():
