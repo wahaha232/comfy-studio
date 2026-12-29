@@ -12,8 +12,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api, attachDialogLightDismissFallback, mediaUrl } from '../api';
+import { api, attachDialogLightDismissFallback, isNativeApp } from '../api';
 import { saveMediaToDevice, shareMediaFile } from '../native/nativeFeatures';
+import { Media } from './Media';
 import type { HistoryItem } from '../types';
 
 interface GalleryViewProps {
@@ -68,6 +69,7 @@ export function GalleryView({ activeServerId, history, onRefreshHistory, onRemix
   };
 
   const handleDelete = async (item: HistoryItem) => {
+    if (!window.confirm('確定要刪除這筆紀錄？（家裡 PC 上的檔案不會刪除）')) return;
     try {
       await api.deleteHistory(item.id);
       if (selected?.id === item.id) {
@@ -96,10 +98,10 @@ export function GalleryView({ activeServerId, history, onRefreshHistory, onRemix
   };
 
   const handleSaveSelected = async () => {
-    if (!selectedMedia || !selectedMediaUrl) return;
+    if (!selected || !selectedMedia) return;
     setSavingMedia(true);
     try {
-      const savedPath = await saveMediaToDevice(selectedMediaUrl, selectedMedia.filename);
+      const savedPath = await saveMediaToDevice(selected.serverId, selectedMedia);
       onNotify(`已儲存至手機：${savedPath}`);
     } catch (err: any) {
       onNotify(err?.message || '儲存失敗', true);
@@ -109,10 +111,10 @@ export function GalleryView({ activeServerId, history, onRefreshHistory, onRemix
   };
 
   const handleShareSelected = async () => {
-    if (!selectedMedia || !selectedMediaUrl) return;
+    if (!selected || !selectedMedia) return;
     setSavingMedia(true);
     try {
-      await shareMediaFile(selectedMediaUrl, selectedMedia.filename, selected?.prompt);
+      await shareMediaFile(selected.serverId, selectedMedia, selected.prompt);
     } catch (err: any) {
       if (!String(err?.message || '').toLowerCase().includes('cancel')) {
         onNotify(err?.message || '分享失敗', true);
@@ -123,7 +125,6 @@ export function GalleryView({ activeServerId, history, onRefreshHistory, onRemix
   };
 
   const selectedMedia = selected?.outputs?.[0] || null;
-  const selectedMediaUrl = selected && selectedMedia ? mediaUrl(selected.serverId, selectedMedia) : null;
 
   return (
     <div>
@@ -157,14 +158,16 @@ export function GalleryView({ activeServerId, history, onRefreshHistory, onRemix
           >
             <Heart size={12} style={{ marginRight: 4, verticalAlign: '-1px' }} /> 收藏
           </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={syncing || !activeServerId}
-            onClick={handleSyncPcHistory}
-          >
-            <RefreshCw size={13} /> {syncing ? '同步中...' : '同步家裡 PC 紀錄'}
-          </button>
+          {isNativeApp && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={syncing || !activeServerId}
+              onClick={handleSyncPcHistory}
+            >
+              <RefreshCw size={13} /> {syncing ? '同步中...' : '同步家裡 PC 紀錄'}
+            </button>
+          )}
         </div>
       </div>
 
@@ -179,16 +182,16 @@ export function GalleryView({ activeServerId, history, onRefreshHistory, onRemix
         <div className="gallery-grid">
           {filtered.map((item) => {
             const first = item.outputs?.[0];
-            const thumbUrl = first ? mediaUrl(item.serverId, first) : null;
             return (
               <article key={item.id} className="gallery-card">
                 <div className="gallery-thumb" onClick={() => openLightbox(item)}>
-                  {thumbUrl ? (
-                    first.isVideoTag ? (
-                      <video src={thumbUrl} muted loop playsInline preload="metadata" />
-                    ) : (
-                      <img src={thumbUrl} alt={item.prompt || item.workflowName} loading="lazy" />
-                    )
+                  {first ? (
+                    <Media
+                      serverId={item.serverId}
+                      media={first}
+                      alt={item.prompt || item.workflowName}
+                      video={{ muted: true, loop: true, preload: 'metadata' }}
+                    />
                   ) : (
                     <div
                       style={{
@@ -264,12 +267,13 @@ export function GalleryView({ activeServerId, history, onRefreshHistory, onRemix
           <div className="dialog-body">
             <div className="lightbox-grid">
               <div className="lightbox-stage">
-                {selectedMedia && selectedMediaUrl ? (
-                  selectedMedia.isVideoTag ? (
-                    <video src={selectedMediaUrl} controls autoPlay loop playsInline />
-                  ) : (
-                    <img src={selectedMediaUrl} alt={selected.prompt || '生成作品'} />
-                  )
+                {selectedMedia ? (
+                  <Media
+                    serverId={selected.serverId}
+                    media={selectedMedia}
+                    alt={selected.prompt || '生成作品'}
+                    video={{ controls: true, autoPlay: true, loop: true }}
+                  />
                 ) : (
                   <div className="muted" style={{ padding: 32 }}>
                     {selected.error || '此任務尚未產生輸出檔案'}

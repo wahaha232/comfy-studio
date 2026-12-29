@@ -18,7 +18,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { api, attachDialogLightDismissFallback } from '../api';
+import { api, attachDialogLightDismissFallback, isNativeApp } from '../api';
 import type { ColorSchemePref, ComfyServer, DiscoveredHost, QueueJobItem, SystemStats } from '../types';
 
 interface SettingsViewProps {
@@ -97,14 +97,15 @@ export function SettingsView({
   const editorDialogRef = useRef<HTMLDialogElement>(null);
 
   const loadQueueDetails = async () => {
-    if (!activeServerId) return;
+    if (!activeServerId || !isNativeApp) return;
     setQueueLoading(true);
     try {
       const q = await api.getQueueDetails(activeServerId);
       setQueueRunning(q.running || []);
       setQueuePending(q.pending || []);
     } catch {
-      // ignore
+      setQueueRunning([]);
+      setQueuePending([]);
     } finally {
       setQueueLoading(false);
     }
@@ -128,16 +129,19 @@ export function SettingsView({
     }
   };
 
-  const handleDeleteQueueJob = async (promptId: string) => {
-    if (!activeServerId) return;
+  const runQueueAction = async (action: () => Promise<unknown>, doneMsg: string) => {
     try {
-      await api.deleteQueueItem(activeServerId, promptId);
+      await action();
       await loadQueueDetails();
       onRefreshStats();
-      onNotify('已取消該排隊任務');
+      onNotify(doneMsg);
     } catch (err: any) {
-      onNotify(err?.message || '取消任務失敗', true);
+      onNotify(err?.message || '操作失敗', true);
     }
+  };
+
+  const handleDeleteQueueJob = async (promptId: string) => {
+    await runQueueAction(() => api.deleteQueueItem(activeServerId, promptId), '已取消該排隊任務');
   };
 
   const handleScanLan = async () => {
@@ -267,6 +271,7 @@ export function SettingsView({
   };
 
   const handleDelete = async (srv: ComfyServer) => {
+    if (!window.confirm(`確定要移除主機「${srv.name}」及其連線設定？`)) return;
     try {
       const res = await api.deleteServer(srv.id);
       onServersChange(res.servers);
@@ -368,7 +373,7 @@ export function SettingsView({
           </div>
 
           {/* LAN Auto-Discovery Scanner */}
-          <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 6 }} className="composer-stack">
+          {isNativeApp && <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 6 }} className="composer-stack">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: '0.88rem' }}>
                 <Radar size={15} color="var(--accent)" /> 區網自動偵測 ComfyUI
@@ -438,7 +443,7 @@ export function SettingsView({
                 ))}
               </div>
             )}
-          </div>
+          </div>}
         </section>
 
         {/* Right Column: GPU Telemetry + Appearance + Security */}
@@ -492,7 +497,7 @@ export function SettingsView({
                   </div>
                 </div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                  <button
+                  {isNativeApp && <><button
                     type="button"
                     className="btn btn-sm"
                     disabled={freeingVram}
@@ -507,17 +512,12 @@ export function SettingsView({
                     onClick={loadQueueDetails}
                   >
                     <ListOrdered size={14} /> {queueLoading ? '讀取佇列...' : '重新整理佇列'}
-                  </button>
+                  </button></>}
                   {(stats.queuePending ?? 0) > 0 && (
                     <button
                       type="button"
                       className="btn btn-danger btn-sm"
-                      onClick={async () => {
-                        await api.clearQueue(activeServerId);
-                        await loadQueueDetails();
-                        onRefreshStats();
-                        onNotify('已清空待執行佇列');
-                      }}
+                      onClick={() => runQueueAction(() => api.clearQueue(activeServerId), '已清空待執行佇列')}
                     >
                       清空等待佇列
                     </button>
@@ -538,12 +538,9 @@ export function SettingsView({
                             type="button"
                             className="btn btn-danger btn-sm"
                             style={{ padding: '2px 8px', fontSize: '0.74rem' }}
-                            onClick={async () => {
-                              await api.interrupt(activeServerId);
-                              await loadQueueDetails();
-                              onRefreshStats();
-                              onNotify('已中斷執行中的任務');
-                            }}
+                            onClick={() =>
+                              runQueueAction(() => api.interrupt(activeServerId, job.promptId), '已中斷執行中的任務')
+                            }
                           >
                             中斷
                           </button>
@@ -607,8 +604,8 @@ export function SettingsView({
             </div>
           </section>
 
-          {/* Optional Password Protection */}
-          <section className="panel composer-stack">
+          {/* Optional Password Protection（後端代理模式才有登入鎖） */}
+          {!isNativeApp && <section className="panel composer-stack">
             <div className="panel-title">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 <Shield size={17} color="var(--accent)" /> 外網安全存取密碼（選用）
@@ -651,7 +648,7 @@ export function SettingsView({
                 )}
               </div>
             )}
-          </section>
+          </section>}
         </div>
       </div>
 
@@ -664,7 +661,7 @@ export function SettingsView({
           <details className="guide-details" open>
             <summary>步驟 1：在家裡電腦啟動 ComfyUI 並允許區網連線</summary>
             <p className="muted" style={{ marginBottom: 4 }}>
-              編輯 ComfyUI 的啟動腳本（如 <code>run_nvidia_gpu.bat</code>），在最後加上 <code>--listen 0.0.0.0</code>（無需額外設定 CORS，因為 ComfyStudio 後端會自動代理！）：
+              編輯 ComfyUI 的啟動腳本（如 <code>run_nvidia_gpu.bat</code>），在最後加上 <code>--listen 0.0.0.0</code>（無需額外設定 CORS）：
             </p>
             <pre>{`python main.py --listen 0.0.0.0 --port 8188`}</pre>
             <p className="muted" style={{ marginTop: 8, marginBottom: 0 }}>

@@ -160,6 +160,7 @@ export function WorkflowsView({ workflows, onWorkflowsChange, onUseWorkflow, onN
   };
 
   const handleDelete = async (wf: CustomWorkflow) => {
+    if (!window.confirm(`確定要刪除工作流「${wf.name}」？`)) return;
     try {
       const res = await api.deleteWorkflow(wf.id);
       onWorkflowsChange(res.custom);

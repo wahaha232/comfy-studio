@@ -20,13 +20,13 @@ import {
   saveLocalServers,
   saveLocalWorkflows,
   updateLocalHistoryItem,
-} from './localStore';
+} from './localStore.ts';
 import {
   BUILTIN_TEMPLATES,
   compileBuiltinTemplate,
   compileCustomWorkflow,
   parseComfyApiWorkflow,
-} from './workflowEngine';
+} from './workflowEngine.ts';
 
 export interface RealtimeEvent {
   type:
@@ -37,7 +37,6 @@ export interface RealtimeEvent {
     | 'progress'
     | 'preview'
     | 'job_completed'
-    | 'execution_done'
     | 'job_error'
     | 'job_cancelled';
   serverId: string;
@@ -132,7 +131,11 @@ async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutM
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    // CapacitorHttp 的 POST 不理會 signal，所以要自己跟逾時賽跑
+    const timedOut = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener('abort', () => reject(new DOMException('連線逾時', 'AbortError')));
+    });
+    return await Promise.race([fetch(url, { ...options, signal: controller.signal }), timedOut]);
   } finally {
     window.clearTimeout(timer);
   }
@@ -183,13 +186,29 @@ function extractOutputsFromComfyNodeOutput(nodeOutput: Record<string, any> = {})
   return results;
 }
 
-// Per-server clientId shared between POST /prompt and WebSocket /ws
-const clientIds = new Map<string, string>();
+/** 把 ComfyUI /history 的單筆紀錄轉成任務結果；失敗與中斷的任務也可能帶有部分輸出 */
+export function jobOutcome(entry: any): Pick<HistoryItem, 'status' | 'outputs' | 'error'> {
+  const all = Object.values(entry?.outputs || {}).flatMap((out) =>
+    extractOutputsFromComfyNodeOutput(out as Record<string, any>)
+  );
+  // PreviewImage 的 temp 檔在 ComfyUI 重啟後就消失，有正式輸出時不收
+  const saved = all.filter((o) => o.type === 'output');
+  const outputs = saved.length > 0 ? saved : all;
+  if (entry?.status?.status_str !== 'error') return { status: 'completed', outputs };
+
+  const messages: [string, any][] = entry.status.messages || [];
+  if (messages.some(([type]) => type === 'execution_interrupted')) return { status: 'cancelled', outputs };
+  const detail = messages.find(([type]) => type === 'execution_error')?.[1];
+  return { status: 'error', outputs, error: detail?.exception_message || 'ComfyUI 執行時發生錯誤' };
+}
+
+// clientId 要跨 App 重啟保留，重開後 ComfyUI 才會繼續把進度送回來
 function getClientId(serverId: string): string {
-  let id = clientIds.get(serverId);
+  const key = `comfystudio_client_id_${serverId}`;
+  let id = localStorage.getItem(key);
   if (!id) {
     id = `comfystudio_${randomHex(6)}`;
-    clientIds.set(serverId, id);
+    localStorage.setItem(key, id);
   }
   return id;
 }
@@ -236,15 +255,90 @@ export function directMediaUrl(
   return `${base}/view?${qs.toString()}`;
 }
 
+/**
+ * <img>/<video> 帶不了驗證 header，而 https 主機會因 Sec-Fetch-Site: cross-site 被 ComfyUI 回 403，
+ * 這兩種主機的媒體都必須改用 fetchDirectMedia 下載。
+ */
+export function directMediaNeedsFetch(serverId: string): boolean {
+  const server = getLocalServerById(serverId);
+  if (server.isDemo) return false;
+  return /^https:/i.test(server.url.trim()) || Object.keys(buildAuthHeaders(server)).length > 0;
+}
+
+export function fetchDirectMedia(
+  serverId: string,
+  media: Pick<OutputMedia, 'filename' | 'subfolder' | 'type'>
+): Promise<Response> {
+  const server = getLocalServerById(serverId);
+  return fetch(directMediaUrl(serverId, media), { headers: server.isDemo ? {} : buildAuthHeaders(server) });
+}
+
+async function fetchQueue(server: ComfyServer): Promise<{ running: any[]; pending: any[] }> {
+  const res = await fetchWithTimeout(
+    `${normalizeBaseUrl(server.url)}/queue`,
+    { headers: buildAuthHeaders(server) },
+    6000
+  );
+  if (!res.ok) throw new Error(`無法讀取佇列 (HTTP ${res.status})`);
+  const data = await res.json();
+  return { running: data.queue_running || [], pending: data.queue_pending || [] };
+}
+
+const hasPrompt = (queue: any[], promptId: string) => queue.some((entry) => entry?.[1] === promptId);
+
+const isUnfinished = (item: HistoryItem) => item.status === 'queued' || item.status === 'running';
+
+/** 任務結束的唯一出口：WebSocket 與輪詢都可能先發現，只有第一個會更新紀錄並通知 */
+function settleJob(serverId: string, promptId: string, outcome: ReturnType<typeof jobOutcome>) {
+  const item = getLocalHistory().find((h) => h.promptId === promptId);
+  if (!item || !isUnfinished(item)) return;
+  const historyItem = updateLocalHistoryItem(promptId, outcome);
+  if (outcome.status === 'completed') {
+    emitRealtime(serverId, { type: 'job_completed', promptId, outputs: outcome.outputs, historyItem });
+  } else if (outcome.status === 'error') {
+    emitRealtime(serverId, { type: 'job_error', promptId, message: outcome.error });
+  } else {
+    emitRealtime(serverId, { type: 'job_cancelled', promptId });
+  }
+}
+
+/** 補上斷線、App 在背景或重啟期間錯過的結果 */
+export async function reconcileJobs(serverId: string): Promise<void> {
+  const unfinished = getLocalHistory().filter((h) => h.serverId === serverId && isUnfinished(h));
+  if (unfinished.length === 0) return;
+  const gone = {
+    status: 'cancelled' as const,
+    outputs: [],
+    error: '主機佇列與紀錄中已無此任務（已取消，或 ComfyUI 已重新啟動）',
+  };
+
+  const server = getLocalServerById(serverId);
+  if (server.isDemo) {
+    for (const item of unfinished) {
+      if (!demoJobs.has(item.promptId)) settleJob(serverId, item.promptId, gone);
+    }
+    return;
+  }
+
+  const queue = await fetchQueue(server);
+  for (const { promptId, status } of unfinished) {
+    if (hasPrompt(queue.running, promptId)) {
+      if (status !== 'running') updateLocalHistoryItem(promptId, { status: 'running' });
+    } else if (!hasPrompt(queue.pending, promptId)) {
+      const entry = await fetchComfyPromptHistory(server, promptId);
+      settleJob(serverId, promptId, entry ? jobOutcome(entry) : gone);
+    }
+  }
+}
+
 async function fetchComfyPromptHistory(server: ComfyServer, promptId: string): Promise<any | null> {
-  if (server.isDemo) return null;
   const base = normalizeBaseUrl(server.url);
   const res = await fetchWithTimeout(
     `${base}/history/${encodeURIComponent(promptId)}`,
     { headers: buildAuthHeaders(server) },
     8000
   );
-  if (!res.ok) return null;
+  if (!res.ok) throw new Error(`無法讀取任務紀錄 (HTTP ${res.status})`);
   const data = await res.json();
   return data?.[promptId] || null;
 }
@@ -401,6 +495,7 @@ export function subscribeDirectRealtime(
   const server = getLocalServerById(serverId);
   if (server.isDemo) {
     onEvent({ type: 'bridge_status', serverId: server.id, connected: true, isDemo: true });
+    reconcileJobs(server.id);
     return () => {
       realtimeListeners.get(serverId)?.delete(onEvent);
     };
@@ -411,6 +506,14 @@ export function subscribeDirectRealtime(
   let reconnectTimer: number | null = null;
   let backoffMs = 2000;
   let lastPreviewObjectUrl: string | null = null;
+
+  const reconcile = () => {
+    reconcileJobs(serverId).catch(() => {
+      // 主機暫時連不上，下一輪再試
+    });
+  };
+  // 需要驗證 header 的主機連不上 WebSocket，也靠這個輪詢取得結果
+  const reconcileTimer = window.setInterval(reconcile, 8000);
 
   const handleBinaryPreview = async (blobOrBuf: Blob | ArrayBuffer) => {
     try {
@@ -450,24 +553,8 @@ export function subscribeDirectRealtime(
       const promptId = data?.prompt_id;
       const nodeId = data?.node;
       if (nodeId === null && promptId) {
-        const hist = await fetchComfyPromptHistory(server, promptId).catch(() => null);
-        const collected: OutputMedia[] = [];
-        if (hist?.outputs) {
-          for (const out of Object.values(hist.outputs)) {
-            collected.push(...extractOutputsFromComfyNodeOutput(out as Record<string, any>));
-          }
-        }
-        if (collected.length > 0) {
-          const updated = updateLocalHistoryItem(promptId, { status: 'completed', outputs: collected });
-          emitRealtime(server.id, {
-            type: 'job_completed',
-            promptId,
-            outputs: collected,
-            historyItem: updated,
-          });
-        } else {
-          emitRealtime(server.id, { type: 'execution_done', promptId });
-        }
+        const entry = await fetchComfyPromptHistory(server, promptId).catch(() => null);
+        if (entry) settleJob(server.id, promptId, jobOutcome(entry));
       } else {
         emitRealtime(server.id, { type: 'executing', promptId, nodeId });
       }
@@ -485,38 +572,17 @@ export function subscribeDirectRealtime(
       return;
     }
 
-    if (type === 'executed') {
-      const promptId = data?.prompt_id;
-      const outputs = extractOutputsFromComfyNodeOutput(data?.output || {});
-      if (promptId && outputs.length > 0) {
-        const updated = updateLocalHistoryItem(promptId, { status: 'completed', outputs });
-        emitRealtime(server.id, {
-          type: 'job_completed',
-          promptId,
-          outputs,
-          historyItem: updated,
-        });
-      }
-      return;
-    }
-
     if (type === 'execution_error') {
-      const promptId = data?.prompt_id;
-      const errMessage = data?.exception_message || 'ComfyUI 執行時發生錯誤';
-      if (promptId) updateLocalHistoryItem(promptId, { status: 'error', error: errMessage });
-      emitRealtime(server.id, {
-        type: 'job_error',
-        promptId,
-        nodeType: data?.node_type || '',
-        message: errMessage,
+      settleJob(server.id, data?.prompt_id, {
+        status: 'error',
+        outputs: [],
+        error: data?.exception_message || 'ComfyUI 執行時發生錯誤',
       });
       return;
     }
 
     if (type === 'execution_interrupted') {
-      const promptId = data?.prompt_id;
-      if (promptId) updateLocalHistoryItem(promptId, { status: 'cancelled' });
-      emitRealtime(server.id, { type: 'job_cancelled', promptId });
+      settleJob(server.id, data?.prompt_id, { status: 'cancelled', outputs: [] });
     }
   };
 
@@ -536,6 +602,7 @@ export function subscribeDirectRealtime(
 
     ws.onopen = () => {
       backoffMs = 2000;
+      reconcile();
       emitRealtime(latestServer.id, { type: 'bridge_status', connected: true, isDemo: false });
     };
 
@@ -552,6 +619,7 @@ export function subscribeDirectRealtime(
     };
 
     ws.onclose = () => {
+      if (closed) return;
       emitRealtime(latestServer.id, { type: 'bridge_status', connected: false, isDemo: false });
       scheduleReconnect();
     };
@@ -573,6 +641,7 @@ export function subscribeDirectRealtime(
 
   return () => {
     closed = true;
+    window.clearInterval(reconcileTimer);
     if (reconnectTimer) window.clearTimeout(reconnectTimer);
     try {
       ws?.close();
@@ -880,7 +949,7 @@ export const directApi = {
     const res = await fetchWithTimeout(
       `${base}/upload/image`,
       { method: 'POST', headers, body: formData },
-      30000
+      180000
     );
     if (!res.ok) {
       const text = await res.text().catch(() => '');
@@ -894,7 +963,9 @@ export const directApi = {
       name,
       subfolder,
       type,
-      previewUrl: directMediaUrl(target.id, { filename: name, subfolder, type }),
+      previewUrl: directMediaNeedsFetch(target.id)
+        ? URL.createObjectURL(file)
+        : directMediaUrl(target.id, { filename: name, subfolder, type }),
     };
   },
 
@@ -951,8 +1022,11 @@ export const directApi = {
           headers: { 'Content-Type': 'application/json', ...buildAuthHeaders(target) },
           body: JSON.stringify({ prompt: compiled.promptGraph, client_id: clientId }),
         },
-        15000
-      );
+        30000
+      ).catch((err) => {
+        if (err?.name !== 'AbortError') throw err;
+        throw new Error('送出逾時，任務可能已經進入佇列；重送前請先到「主機設定」查看佇列');
+      });
       const text = await res.text();
       let json: any = {};
       try {
@@ -1008,19 +1082,30 @@ export const directApi = {
     };
   },
 
-  interrupt: async (serverId: string) => {
+  /** 只中斷指定的任務，不影響主機上其他人或其他裝置的任務 */
+  interrupt: async (serverId: string, promptId: string) => {
     const target = getLocalServerById(serverId);
     if (target.isDemo) {
       interruptDemoJobs(target.id);
       return { ok: true };
     }
-    const base = normalizeBaseUrl(target.url);
+    const queue = await fetchQueue(target);
+    if (hasPrompt(queue.pending, promptId)) return directApi.deleteQueueItem(serverId, promptId);
+    if (!hasPrompt(queue.running, promptId)) {
+      await reconcileJobs(target.id);
+      return { ok: true };
+    }
     const res = await fetchWithTimeout(
-      `${base}/interrupt`,
-      { method: 'POST', headers: buildAuthHeaders(target) },
+      `${normalizeBaseUrl(target.url)}/interrupt`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...buildAuthHeaders(target) },
+        body: JSON.stringify({ prompt_id: promptId }),
+      },
       6000
     );
-    return { ok: res.ok };
+    if (!res.ok) throw new Error(`中斷任務失敗 (HTTP ${res.status})`);
+    return { ok: true };
   },
 
   clearQueue: async (serverId: string) => {
@@ -1039,7 +1124,9 @@ export const directApi = {
       },
       6000
     );
-    return { ok: res.ok };
+    if (!res.ok) throw new Error(`清空佇列失敗 (HTTP ${res.status})`);
+    await reconcileJobs(target.id);
+    return { ok: true };
   },
 
   getWorkflows: async (): Promise<{ builtin: BuiltinTemplate[]; custom: CustomWorkflow[] }> => ({
@@ -1148,10 +1235,7 @@ export const directApi = {
       }));
       return { running, pending: [] };
     }
-    const base = normalizeBaseUrl(target.url);
-    const res = await fetchWithTimeout(`${base}/queue`, { headers: buildAuthHeaders(target) }, 6000);
-    if (!res.ok) throw new Error(`無法讀取佇列 (HTTP ${res.status})`);
-    const data = await res.json();
+    const queue = await fetchQueue(target);
 
     const extractSummary = (entry: any): string => {
       const graph = entry?.[2];
@@ -1170,7 +1254,7 @@ export const directApi = {
     };
 
     const mapList = (arr: any[], status: 'running' | 'pending'): QueueJobItem[] =>
-      (Array.isArray(arr) ? arr : []).map((entry) => ({
+      arr.map((entry) => ({
         number: Number(entry?.[0] ?? 0),
         promptId: String(entry?.[1] ?? ''),
         status,
@@ -1178,8 +1262,8 @@ export const directApi = {
       }));
 
     return {
-      running: mapList(data.queue_running, 'running'),
-      pending: mapList(data.queue_pending, 'pending'),
+      running: mapList(queue.running, 'running'),
+      pending: mapList(queue.pending, 'pending'),
     };
   },
 
@@ -1200,6 +1284,7 @@ export const directApi = {
       6000
     );
     if (!res.ok) throw new Error(`取消排隊任務失敗 (HTTP ${res.status})`);
+    await reconcileJobs(target.id);
     return { ok: true };
   },
 
@@ -1223,13 +1308,8 @@ export const directApi = {
     const entries = Object.entries(raw || {}) as [string, any][];
     for (const [promptId, entry] of entries) {
       if (existingIds.has(promptId)) continue;
-      const outputs: OutputMedia[] = [];
-      if (entry?.outputs && typeof entry.outputs === 'object') {
-        for (const nodeOut of Object.values(entry.outputs)) {
-          outputs.push(...extractOutputsFromComfyNodeOutput(nodeOut as Record<string, any>));
-        }
-      }
-      if (outputs.length === 0) continue;
+      const { status, outputs } = jobOutcome(entry);
+      if (status !== 'completed' || outputs.length === 0) continue;
 
       let promptText = '';
       let resolvedSeed: number | null = null;

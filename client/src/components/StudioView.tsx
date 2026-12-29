@@ -20,8 +20,9 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { api, attachDialogLightDismissFallback, isNativeApp, mediaUrl } from '../api';
+import { api, attachDialogLightDismissFallback, fetchMedia, isNativeApp } from '../api';
 import { capturePhotoAsFile, saveMediaToDevice, shareMediaFile } from '../native/nativeFeatures';
+import { Media } from './Media';
 import { PromptToolkit } from './PromptToolkit';
 import type {
   BuiltinParams,
@@ -194,10 +195,10 @@ export function StudioView({
     }
   };
 
-  const handleSaveMedia = async (url: string, filename: string) => {
+  const handleSaveMedia = async (serverId: string, media: OutputMedia) => {
     setSavingMedia(true);
     try {
-      const savedPath = await saveMediaToDevice(url, filename);
+      const savedPath = await saveMediaToDevice(serverId, media);
       onNotify(`已儲存至手機：${savedPath}`);
     } catch (err: any) {
       onNotify(err?.message || '儲存失敗', true);
@@ -206,10 +207,10 @@ export function StudioView({
     }
   };
 
-  const handleShareMedia = async (url: string, filename: string, prompt?: string) => {
+  const handleShareMedia = async (serverId: string, media: OutputMedia, prompt?: string) => {
     setSavingMedia(true);
     try {
-      await shareMediaFile(url, filename, prompt);
+      await shareMediaFile(serverId, media, prompt);
     } catch (err: any) {
       if (!String(err?.message || '').toLowerCase().includes('cancel')) {
         onNotify(err?.message || '分享失敗', true);
@@ -223,9 +224,7 @@ export function StudioView({
     if (!activeServer || !latestResult) return;
     try {
       setUploading(true);
-      const url = mediaUrl(latestResult.serverId, output);
-      const resp = await fetch(url);
-      const blob = await resp.blob();
+      const blob = await fetchMedia(latestResult.serverId, output);
       const file = new File([blob], output.filename, { type: blob.type || 'image/png' });
       const uploaded = await api.uploadMedia(activeServer.id, file);
       setMode('builtin');
@@ -247,7 +246,6 @@ export function StudioView({
 
   const activeOutputs = latestResult?.outputs || [];
   const currentMedia: OutputMedia | null = activeOutputs[selectedOutputIdx] || activeOutputs[0] || null;
-  const currentMediaUrl = currentMedia && latestResult ? mediaUrl(latestResult.serverId, currentMedia) : null;
   const progressPct = liveJob.maxStep > 0 ? Math.min(100, Math.round((liveJob.step / liveJob.maxStep) * 100)) : 0;
 
   const ratios = isVideoMode ? VIDEO_RATIOS : IMAGE_RATIOS;
@@ -1029,26 +1027,14 @@ export function StudioView({
           <div className="stage-viewport">
             {liveJob.active && liveJob.previewDataUrl ? (
               <img className="stage-media" src={liveJob.previewDataUrl} alt="即時潛空間預覽圖" />
-            ) : currentMedia && currentMediaUrl ? (
-              currentMedia.isVideoTag ? (
-                <video
-                  key={currentMediaUrl}
-                  className="stage-media"
-                  src={currentMediaUrl}
-                  controls
-                  autoPlay
-                  loop
-                  muted
-                  playsInline
-                />
-              ) : (
-                <img
-                  key={currentMediaUrl}
-                  className="stage-media"
-                  src={currentMediaUrl}
-                  alt={latestResult?.prompt || '生成的 AI 作品'}
-                />
-              )
+            ) : currentMedia && latestResult ? (
+              <Media
+                className="stage-media"
+                serverId={latestResult.serverId}
+                media={currentMedia}
+                alt={latestResult.prompt || '生成的 AI 作品'}
+                video={{ controls: true, autoPlay: true, loop: true, muted: true }}
+              />
             ) : (
               <div className="stage-empty">
                 <div className="brand-mark" style={{ width: 52, height: 52, borderRadius: 14 }}>
@@ -1100,20 +1086,20 @@ export function StudioView({
                   className={`thumb-btn ${idx === selectedOutputIdx ? 'active' : ''}`}
                   onClick={() => setSelectedOutputIdx(idx)}
                 >
-                  <img src={mediaUrl(latestResult!.serverId, out)} alt={`成果 ${idx + 1}`} />
+                  <Media serverId={latestResult!.serverId} media={out} alt={`成果 ${idx + 1}`} />
                 </button>
               ))}
             </div>
           )}
 
           {/* Post-generation Quick Actions */}
-          {currentMedia && latestResult && currentMediaUrl && (
+          {currentMedia && latestResult && (
             <div className="stage-actions">
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
                 disabled={savingMedia}
-                onClick={() => handleSaveMedia(currentMediaUrl, currentMedia.filename)}
+                onClick={() => handleSaveMedia(latestResult.serverId, currentMedia)}
               >
                 <Download size={14} /> {savingMedia ? '處理中...' : '存到手機'}
               </button>
@@ -1121,7 +1107,7 @@ export function StudioView({
                 type="button"
                 className="btn btn-sm"
                 disabled={savingMedia}
-                onClick={() => handleShareMedia(currentMediaUrl, currentMedia.filename, latestResult.prompt)}
+                onClick={() => handleShareMedia(latestResult.serverId, currentMedia, latestResult.prompt)}
               >
                 <Share2 size={14} /> 分享
               </button>
@@ -1180,12 +1166,15 @@ export function StudioView({
           </form>
         </div>
         <div className="dialog-body" style={{ display: 'grid', placeItems: 'center', background: 'var(--bg-stage)' }}>
-          {currentMedia && currentMediaUrl &&
-            (currentMedia.isVideoTag ? (
-              <video src={currentMediaUrl} controls autoPlay loop style={{ maxWidth: '100%', maxHeight: '75dvh' }} />
-            ) : (
-              <img src={currentMediaUrl} alt={latestResult?.prompt || '預覽圖'} style={{ maxWidth: '100%', maxHeight: '75dvh' }} />
-            ))}
+          {currentMedia && latestResult && (
+            <Media
+              serverId={latestResult.serverId}
+              media={currentMedia}
+              alt={latestResult.prompt || '預覽圖'}
+              style={{ maxWidth: '100%', maxHeight: '75dvh' }}
+              video={{ controls: true, loop: true }}
+            />
+          )}
         </div>
       </dialog>
     </div>

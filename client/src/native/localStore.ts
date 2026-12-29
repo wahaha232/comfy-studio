@@ -18,7 +18,7 @@ function writeJson<T>(key: string, data: T): void {
   try {
     localStorage.setItem(key, JSON.stringify(data));
   } catch {
-    // ignore quota errors
+    throw new Error('手機儲存空間不足，設定沒有存檔');
   }
 }
 
@@ -89,8 +89,17 @@ export function getLocalHistory(): HistoryItem[] {
 }
 
 export function saveLocalHistory(items: HistoryItem[]): HistoryItem[] {
-  writeJson(HISTORY_KEY, items);
-  return items;
+  // 空間不足時捨棄較舊的一半紀錄再試；任務已送出，不能因為紀錄存不下而報錯
+  let list = items;
+  while (true) {
+    try {
+      writeJson(HISTORY_KEY, list);
+      return list;
+    } catch {
+      if (list.length === 0) return list;
+      list = list.slice(0, Math.floor(list.length / 2));
+    }
+  }
 }
 
 export function addLocalHistoryItem(item: HistoryItem): HistoryItem {

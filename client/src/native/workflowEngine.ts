@@ -35,7 +35,7 @@ export const BUILTIN_TEMPLATES: BuiltinTemplate[] = [
     subtitle: '輸入動態描述詞讓家裡 PC 渲染短影片',
     mediaType: 'video',
     requiresImage: false,
-    description: '針對 Wan 2.1 / LTX-Video 設計的影片生成工作流（搭配 VHS_VideoCombine 輸出 MP4）。',
+    description: '針對 Wan 2.1 設計的影片生成工作流（搭配 VHS_VideoCombine 輸出 MP4）。',
   },
   {
     id: 'img2vid',
@@ -64,7 +64,8 @@ export function compileBuiltinTemplate(
   const samplerName = params.samplerName || 'euler';
   const scheduler = params.scheduler || 'normal';
   const batchSize = Math.max(1, Math.min(4, Number(params.batchSize) || 1));
-  const denoise = Math.max(0.05, Math.min(1, Number(params.denoise) || (templateId === 'img2img' ? 0.65 : 1)));
+  // 文生圖從空白 latent 開始，denoise 必須是 1；介面會一律帶上圖生圖用的 0.65
+  const denoise = templateId === 'img2img' ? Math.max(0.05, Math.min(1, Number(params.denoise) || 0.65)) : 1;
   const checkpoint = params.checkpoint || 'juggernautXL_v9Rdphoto2Lightning.safetensors';
   const lora = params.lora && params.lora !== 'none' ? params.lora : null;
   const loraStrength = Number(params.loraStrength ?? 0.8);

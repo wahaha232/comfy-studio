@@ -4,16 +4,21 @@ import crypto from 'node:crypto';
 import WebSocket, { WebSocketServer } from 'ws';
 import {
   DEMO_ASSETS_DIR,
+  getHistory,
   getServerById,
   updateHistoryItem,
 } from './store.js';
 import {
   buildAuthHeaders,
-  extractOutputsFromComfyNodeOutput,
   fetchComfyPromptHistory,
+  fetchQueue,
+  hasPrompt,
+  jobOutcome,
   toWebSocketUrl,
 } from './comfyClient.js';
 import { isRequestAuthenticated } from './auth.js';
+
+const isUnfinished = (item) => item.status === 'queued' || item.status === 'running';
 
 export class ComfyWsBridge {
   constructor(httpServer) {
@@ -22,8 +27,11 @@ export class ComfyWsBridge {
     this.upstreams = new Map(); // serverId -> { ws, clientId, reconnectTimer, connected, url }
     this.demoJobs = new Map(); // promptId -> { cancelled, timer }
 
+    // 補上 WebSocket 斷線或後端重啟期間錯過的結果
+    setInterval(() => this.reconcileJobs(), 8000).unref();
+
     httpServer.on('upgrade', (req, socket, head) => {
-      const url = new URL(req.url, `http://${req.headers.host}`);
+      const url = new URL(req.url, 'http://localhost');
       if (url.pathname !== '/ws/comfy') {
         socket.destroy();
         return;
@@ -172,6 +180,7 @@ export class ComfyWsBridge {
     });
 
     upstream.on('close', () => {
+      if (this.upstreams.get(server.id) !== entry) return; // 已被 resetUpstream 換掉
       entry.connected = false;
       this.broadcast(server.id, { type: 'bridge_status', connected: false, isDemo: false });
       this.scheduleReconnect(server.id, entry);
@@ -207,6 +216,47 @@ export class ComfyWsBridge {
     this.broadcast(serverId, { type: 'preview', dataUrl });
   }
 
+  /** 任務結束的唯一出口：WebSocket 與輪詢都可能先發現，只有第一個會更新紀錄並通知 */
+  settleJob(serverId, promptId, outcome) {
+    const item = getHistory().find((h) => h.promptId === promptId);
+    if (!item || !isUnfinished(item)) return;
+    const historyItem = updateHistoryItem(promptId, outcome);
+    if (outcome.status === 'completed') {
+      this.broadcast(serverId, { type: 'job_completed', promptId, outputs: outcome.outputs, historyItem });
+    } else if (outcome.status === 'error') {
+      this.broadcast(serverId, { type: 'job_error', promptId, message: outcome.error });
+    } else {
+      this.broadcast(serverId, { type: 'job_cancelled', promptId });
+    }
+  }
+
+  async reconcileJobs() {
+    const unfinished = getHistory().filter(isUnfinished);
+    const gone = {
+      status: 'cancelled',
+      outputs: [],
+      error: '主機佇列與紀錄中已無此任務（已取消，或 ComfyUI 已重新啟動）',
+    };
+    for (const serverId of new Set(unfinished.map((h) => h.serverId))) {
+      const server = getServerById(serverId);
+      try {
+        const queue = server.isDemo ? null : await fetchQueue(server);
+        for (const { promptId, status } of unfinished.filter((h) => h.serverId === serverId)) {
+          if (server.isDemo) {
+            if (!this.demoJobs.has(promptId)) this.settleJob(serverId, promptId, gone);
+          } else if (hasPrompt(queue.running, promptId)) {
+            if (status !== 'running') updateHistoryItem(promptId, { status: 'running' });
+          } else if (!hasPrompt(queue.pending, promptId)) {
+            const entry = await fetchComfyPromptHistory(server, promptId);
+            this.settleJob(serverId, promptId, entry ? jobOutcome(entry) : gone);
+          }
+        }
+      } catch {
+        // 主機暫時連不上，下一輪再試
+      }
+    }
+  }
+
   async handleComfyEvent(server, msg) {
     const { type, data } = msg || {};
 
@@ -229,25 +279,8 @@ export class ComfyWsBridge {
       const promptId = data?.prompt_id;
       const nodeId = data?.node;
       if (nodeId === null && promptId) {
-        // Execution finished; fetch history as fallback if executed output wasn't emitted
-        const hist = await fetchComfyPromptHistory(server, promptId).catch(() => null);
-        const collected = [];
-        if (hist?.outputs) {
-          for (const out of Object.values(hist.outputs)) {
-            collected.push(...extractOutputsFromComfyNodeOutput(out));
-          }
-        }
-        if (collected.length > 0) {
-          const updated = updateHistoryItem(promptId, { status: 'completed', outputs: collected });
-          this.broadcast(server.id, {
-            type: 'job_completed',
-            promptId,
-            outputs: collected,
-            historyItem: updated,
-          });
-        } else {
-          this.broadcast(server.id, { type: 'execution_done', promptId });
-        }
+        const entry = await fetchComfyPromptHistory(server, promptId).catch(() => null);
+        if (entry) this.settleJob(server.id, promptId, jobOutcome(entry));
       } else {
         this.broadcast(server.id, { type: 'executing', promptId, nodeId });
       }
@@ -265,42 +298,17 @@ export class ComfyWsBridge {
       return;
     }
 
-    if (type === 'executed') {
-      const promptId = data?.prompt_id;
-      const outputs = extractOutputsFromComfyNodeOutput(data?.output || {});
-      if (promptId && outputs.length > 0) {
-        const updated = updateHistoryItem(promptId, { status: 'completed', outputs });
-        this.broadcast(server.id, {
-          type: 'job_completed',
-          promptId,
-          outputs,
-          historyItem: updated,
-        });
-      }
-      return;
-    }
-
     if (type === 'execution_error') {
-      const promptId = data?.prompt_id;
-      const errMessage = data?.exception_message || 'ComfyUI 執行時發生錯誤';
-      if (promptId) {
-        updateHistoryItem(promptId, { status: 'error', error: errMessage });
-      }
-      this.broadcast(server.id, {
-        type: 'job_error',
-        promptId,
-        nodeType: data?.node_type || '',
-        message: errMessage,
+      this.settleJob(server.id, data?.prompt_id, {
+        status: 'error',
+        outputs: [],
+        error: data?.exception_message || 'ComfyUI 執行時發生錯誤',
       });
       return;
     }
 
     if (type === 'execution_interrupted') {
-      const promptId = data?.prompt_id;
-      if (promptId) {
-        updateHistoryItem(promptId, { status: 'cancelled' });
-      }
-      this.broadcast(server.id, { type: 'job_cancelled', promptId });
+      this.settleJob(server.id, data?.prompt_id, { status: 'cancelled', outputs: [] });
     }
   }
 

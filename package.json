@@ -1,6 +1,6 @@
 {
   "name": "comfy-studio",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Responsive PWA & Backend Proxy for controlling your home ComfyUI to generate images and videos",
   "scripts": {
@@ -9,7 +9,7 @@
     "dev:server": "npm --prefix server run dev",
     "dev:client": "npm --prefix client run dev",
     "build": "npm --prefix client run build",
-    "start": "NODE_ENV=production npm --prefix server start"
+    "start": "npm --prefix server start"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

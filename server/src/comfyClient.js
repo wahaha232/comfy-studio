@@ -326,25 +326,35 @@ export async function queuePromptOnComfy(server, promptGraph, clientId) {
   return json; // { prompt_id, number, node_errors }
 }
 
-export async function interruptComfy(server) {
-  if (server.isDemo) return { ok: true };
-  const base = normalizeBaseUrl(server.url);
-  const res = await fetchWithTimeout(`${base}/interrupt`, {
+async function postComfy(server, route, body) {
+  const res = await fetchWithTimeout(`${normalizeBaseUrl(server.url)}${route}`, {
     method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...buildAuthHeaders(server) },
+    body: JSON.stringify(body),
+  }, 6000);
+  if (!res.ok) throw new Error(`ComfyUI 拒絕了要求 (HTTP ${res.status})`);
+}
+
+export async function fetchQueue(server) {
+  const res = await fetchWithTimeout(`${normalizeBaseUrl(server.url)}/queue`, {
     headers: buildAuthHeaders(server),
   }, 6000);
-  return { ok: res.ok };
+  if (!res.ok) throw new Error(`無法讀取佇列 (HTTP ${res.status})`);
+  const data = await res.json();
+  return { running: data.queue_running || [], pending: data.queue_pending || [] };
+}
+
+export const hasPrompt = (queue, promptId) => queue.some((entry) => entry?.[1] === promptId);
+
+/** 只取消指定的任務，不影響主機上其他人或其他裝置的任務 */
+export async function cancelComfyJob(server, promptId) {
+  const queue = await fetchQueue(server);
+  if (hasPrompt(queue.pending, promptId)) return postComfy(server, '/queue', { delete: [promptId] });
+  if (hasPrompt(queue.running, promptId)) return postComfy(server, '/interrupt', { prompt_id: promptId });
 }
 
 export async function clearComfyQueue(server) {
-  if (server.isDemo) return { ok: true };
-  const base = normalizeBaseUrl(server.url);
-  const res = await fetchWithTimeout(`${base}/queue`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...buildAuthHeaders(server) },
-    body: JSON.stringify({ clear: true }),
-  }, 6000);
-  return { ok: res.ok };
+  await postComfy(server, '/queue', { clear: true });
 }
 
 export async function fetchComfyPromptHistory(server, promptId) {
@@ -353,7 +363,7 @@ export async function fetchComfyPromptHistory(server, promptId) {
   const res = await fetchWithTimeout(`${base}/history/${encodeURIComponent(promptId)}`, {
     headers: buildAuthHeaders(server),
   }, 8000);
-  if (!res.ok) return null;
+  if (!res.ok) throw new Error(`無法讀取任務紀錄 (HTTP ${res.status})`);
   const data = await res.json();
   return data?.[promptId] || null;
 }
@@ -385,6 +395,20 @@ export function extractOutputsFromComfyNodeOutput(nodeOutput = {}) {
     }
   }
   return results;
+}
+
+/** 把 ComfyUI /history 的單筆紀錄轉成任務結果；失敗與中斷的任務也可能帶有部分輸出 */
+export function jobOutcome(entry) {
+  const all = Object.values(entry?.outputs || {}).flatMap((out) => extractOutputsFromComfyNodeOutput(out));
+  // PreviewImage 的 temp 檔在 ComfyUI 重啟後就消失，有正式輸出時不收
+  const saved = all.filter((o) => o.type === 'output');
+  const outputs = saved.length > 0 ? saved : all;
+  if (entry?.status?.status_str !== 'error') return { status: 'completed', outputs };
+
+  const messages = entry.status.messages || [];
+  if (messages.some(([type]) => type === 'execution_interrupted')) return { status: 'cancelled', outputs };
+  const detail = messages.find(([type]) => type === 'execution_error')?.[1];
+  return { status: 'error', outputs, error: detail?.exception_message || 'ComfyUI 執行時發生錯誤' };
 }
 
 export function getDemoAssetPath(filename, type = 'output') {

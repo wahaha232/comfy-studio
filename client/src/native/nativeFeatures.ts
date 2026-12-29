@@ -3,6 +3,8 @@ import { LocalNotifications } from '@capacitor/local-notifications';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import { Camera, CameraResultType, CameraSource } from '@capacitor/camera';
+import { fetchMedia, mediaUrl } from '../api';
+import type { OutputMedia } from '../types';
 
 let notifPermissionRequested = false;
 
@@ -33,7 +35,6 @@ export async function sendJobNotification(title: string, body: string): Promise<
           id: Math.floor(Date.now() % 2_000_000_000),
           title,
           body: body.slice(0, 140),
-          schedule: { at: new Date(Date.now() + 100) },
         },
       ],
     });
@@ -61,14 +62,14 @@ function sanitizeFilename(name: string): string {
 }
 
 /**
- * Save generated image/video to the phone's storage (Documents/ComfyStudio or Pictures/ComfyStudio).
+ * Save generated image/video to the phone's storage (Documents/ComfyStudio).
  */
-export async function saveMediaToDevice(url: string, filename: string): Promise<string> {
-  const safeName = sanitizeFilename(filename);
+export async function saveMediaToDevice(serverId: string, media: OutputMedia): Promise<string> {
+  const safeName = sanitizeFilename(media.filename);
 
   if (!Capacitor.isNativePlatform()) {
     const a = document.createElement('a');
-    a.href = url;
+    a.href = mediaUrl(serverId, media);
     a.download = safeName;
     document.body.appendChild(a);
     a.click();
@@ -76,12 +77,10 @@ export async function saveMediaToDevice(url: string, filename: string): Promise<
     return safeName;
   }
 
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`下載檔案失敗 (HTTP ${res.status})`);
-  const blob = await res.blob();
-  const base64 = await blobToBase64(blob);
+  const base64 = await blobToBase64(await fetchMedia(serverId, media));
 
-  const relPath = `ComfyStudio/${safeName}`;
+  // ComfyUI 清空 output 後檔名編號會重來，加時間戳避免蓋掉手機上的舊作品
+  const relPath = `ComfyStudio/${Date.now()}_${safeName}`;
   await Filesystem.writeFile({
     path: relPath,
     data: base64,
@@ -95,21 +94,18 @@ export async function saveMediaToDevice(url: string, filename: string): Promise<
 /**
  * Share generated image/video using Android native Share Sheet (LINE, IG, Photos, etc.).
  */
-export async function shareMediaFile(url: string, filename: string, text?: string): Promise<void> {
-  const safeName = sanitizeFilename(filename);
+export async function shareMediaFile(serverId: string, media: OutputMedia, text?: string): Promise<void> {
+  const safeName = sanitizeFilename(media.filename);
 
   if (!Capacitor.isNativePlatform()) {
     if (navigator.share) {
-      await navigator.share({ title: 'ComfyStudio 作品', text: text || '', url });
+      await navigator.share({ title: 'ComfyStudio 作品', text: text || '', url: new URL(mediaUrl(serverId, media), window.location.href).href });
       return;
     }
     throw new Error('目前瀏覽器不支援系統分享');
   }
 
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`讀取檔案失敗 (HTTP ${res.status})`);
-  const blob = await res.blob();
-  const base64 = await blobToBase64(blob);
+  const base64 = await blobToBase64(await fetchMedia(serverId, media));
 
   const cached = await Filesystem.writeFile({
     path: `share_${Date.now()}_${safeName}`,

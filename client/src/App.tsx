@@ -105,6 +105,8 @@ export default function App() {
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const activeServerIdRef = useRef('');
+  activeServerIdRef.current = activeServerId;
 
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -195,9 +197,9 @@ export default function App() {
     if (!activeServerId) return;
     try {
       const s = await api.getStats(activeServerId);
-      setStats(s);
+      if (activeServerIdRef.current === activeServerId) setStats(s);
     } catch {
-      setStats(null);
+      if (activeServerIdRef.current === activeServerId) setStats(null);
     }
   }, [activeServerId]);
 
@@ -206,6 +208,7 @@ export default function App() {
     setModelsLoading(true);
     try {
       const m = await api.getModels(activeServerId);
+      if (activeServerIdRef.current !== activeServerId) return;
       setModels(m);
       setParams((prev) => ({
         ...prev,
@@ -213,11 +216,13 @@ export default function App() {
         unet: m.unets?.length && !m.unets.includes(prev.unet) ? m.unets[0] : prev.unet,
         clip: m.clips?.length && !m.clips.includes(prev.clip) ? m.clips[0] : prev.clip,
         videoVae: m.vaes?.length && !m.vaes.includes(prev.videoVae) ? m.vaes[0] : prev.videoVae,
+        lora: m.loras.includes(prev.lora) ? prev.lora : 'none',
+        vae: m.vaes.includes(prev.vae) ? prev.vae : 'auto',
       }));
     } catch {
-      setModels(null);
+      if (activeServerIdRef.current === activeServerId) setModels(null);
     } finally {
-      setModelsLoading(false);
+      if (activeServerIdRef.current === activeServerId) setModelsLoading(false);
     }
   }, [activeServerId]);
 
@@ -232,9 +237,20 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [activeServerId, activeServerUrl, authStatus?.authenticated, refreshStats, refreshModels]);
 
+  // 開 App 時主機還沒開機的話，上線後自動補讀模型清單
+  useEffect(() => {
+    if (stats?.online && !models && !modelsLoading) refreshModels();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在上線狀態改變時補讀，失敗不重複重試
+  }, [stats?.online]);
+
   // Real-time WebSocket connection (direct to ComfyUI in APK, or via WS bridge in web mode)
   useEffect(() => {
     if (!activeServerId || !authStatus?.authenticated) return;
+
+    // 進度屬於前一台主機，切換後不能擋住新主機送任務
+    setLiveJob(EMPTY_JOB);
+    setQueueRemaining(0);
+    setWsConnected(false);
 
     const handleRealtimeMsg = (msg: any) => {
       if (msg.type === 'bridge_status') {
@@ -253,12 +269,14 @@ export default function App() {
         setLiveJob((prev) => ({
           ...prev,
           active: true,
+          promptId: msg.promptId || prev.promptId,
           nodeLabel: msg.nodeLabel || (msg.nodeId ? `執行節點 #${msg.nodeId}` : '處理中...'),
         }));
       } else if (msg.type === 'progress') {
         setLiveJob((prev) => ({
           ...prev,
           active: true,
+          promptId: msg.promptId || prev.promptId,
           step: Number(msg.value || 0),
           maxStep: Number(msg.max || 1),
         }));
@@ -269,12 +287,15 @@ export default function App() {
         }));
       } else if (msg.type === 'job_completed') {
         setLiveJob(EMPTY_JOB);
-        if (msg.historyItem) {
-          setLatestResult(msg.historyItem);
-        }
+        const hasOutput = msg.outputs?.length > 0;
+        if (hasOutput) setLatestResult(msg.historyItem);
         loadHistory();
         refreshStats();
-        const doneTitle = msg.historyItem?.mediaType === 'video' ? '影片渲染完成！' : '圖片生成完成！';
+        const doneTitle = !hasOutput
+          ? '任務已完成，但沒有輸出圖片或影片'
+          : msg.historyItem?.mediaType === 'video'
+            ? '影片渲染完成！'
+            : '圖片生成完成！';
         notify(doneTitle);
         sendJobNotification(doneTitle, msg.historyItem?.prompt || '點擊查看最新生成的作品');
       } else if (msg.type === 'job_error') {
@@ -312,10 +333,9 @@ export default function App() {
       };
 
       ws.onclose = () => {
+        if (closedByCleanup) return;
         setWsConnected(false);
-        if (!closedByCleanup) {
-          reconnectTimer = window.setTimeout(connect, 3000);
-        }
+        reconnectTimer = window.setTimeout(connect, 3000);
       };
     };
 
@@ -376,8 +396,12 @@ export default function App() {
 
   const handleCancel = async () => {
     if (!activeServerId) return;
+    if (!liveJob.promptId) {
+      notify('任務還在送出中，請稍候再中斷', true);
+      return;
+    }
     try {
-      await api.interrupt(activeServerId);
+      await api.interrupt(activeServerId, liveJob.promptId);
       setLiveJob(EMPTY_JOB);
       notify('已送出中斷指令至 ComfyUI');
     } catch (err: any) {
@@ -387,6 +411,10 @@ export default function App() {
 
   const handleRemix = (item: HistoryItem) => {
     if (item.mode === 'custom' && item.workflowId) {
+      if (!customWorkflows.some((w) => w.id === item.workflowId)) {
+        notify('這個作品使用的自訂工作流已被刪除，無法套用', true);
+        return;
+      }
       setMode('custom');
       setSelectedWorkflowId(item.workflowId);
       setCustomValues(item.customValues || {});
@@ -603,7 +631,11 @@ export default function App() {
               templateId={templateId}
               setTemplateId={setTemplateId}
               selectedWorkflowId={selectedWorkflowId}
-              setSelectedWorkflowId={setSelectedWorkflowId}
+              setSelectedWorkflowId={(id) => {
+                // 欄位以節點編號識別，不同工作流會重複，不能把值帶過去
+                setSelectedWorkflowId(id);
+                setCustomValues({});
+              }}
               params={params}
               setParams={setParams}
               customValues={customValues}
@@ -620,7 +652,13 @@ export default function App() {
           {tab === 'workflows' && (
             <WorkflowsView
               workflows={customWorkflows}
-              onWorkflowsChange={setCustomWorkflows}
+              onWorkflowsChange={(list) => {
+                setCustomWorkflows(list);
+                if (!list.some((w) => w.id === selectedWorkflowId)) {
+                  setSelectedWorkflowId(list[0]?.id || '');
+                  setCustomValues({});
+                }
+              }}
               onUseWorkflow={(wf) => {
                 setMode('custom');
                 setSelectedWorkflowId(wf.id);

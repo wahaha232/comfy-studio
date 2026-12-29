@@ -20,6 +20,23 @@ export function isEnvPasswordLocked() {
   return Boolean(process.env.APP_PASSWORD && process.env.APP_PASSWORD.trim().length > 0);
 }
 
+let failedLogins = 0;
+let lockedUntil = 0;
+
+/** 連錯 5 次鎖 60 秒。shortcut: 全域計數（Tunnel 後面看不到真實 IP），改成多人使用時要依使用者分開 */
+export function tryLogin(input) {
+  if (Date.now() < lockedUntil) return 'locked';
+  if (verifyPassword(input)) {
+    failedLogins = 0;
+    return 'ok';
+  }
+  if (++failedLogins >= 5) {
+    failedLogins = 0;
+    lockedUntil = Date.now() + 60_000;
+  }
+  return 'wrong';
+}
+
 export function verifyPassword(input) {
   if (!input || typeof input !== 'string') return false;
   const envPass = process.env.APP_PASSWORD?.trim();
@@ -48,15 +65,18 @@ export function setAppPassword(newPassword) {
   }
   const salt = crypto.randomBytes(16).toString('hex');
   const passwordHash = hashPassword(newPassword.trim(), salt);
-  saveSettings({ passwordHash, passwordSalt: salt });
+  // 換掉簽章密鑰，讓舊密碼登入過的裝置全部失效
+  saveSettings({ passwordHash, passwordSalt: salt, sessionSecret: crypto.randomBytes(32).toString('hex') });
   return { enabled: true };
 }
 
+// 納入環境變數密碼，更換 APP_PASSWORD 後舊登入也會失效
+const sessionKey = () => getSettings().sessionSecret + (process.env.APP_PASSWORD?.trim() || '');
+
 export function createSessionToken() {
-  const settings = getSettings();
   const expiresAt = Date.now() + SESSION_TTL_MS;
   const payload = `v1.${expiresAt}`;
-  const sig = crypto.createHmac('sha256', settings.sessionSecret).update(payload).digest('hex');
+  const sig = crypto.createHmac('sha256', sessionKey()).update(payload).digest('hex');
   return `${payload}.${sig}`;
 }
 
@@ -68,9 +88,8 @@ export function verifySessionToken(token) {
   if (ver !== 'v1') return false;
   const exp = Number(expStr);
   if (!Number.isFinite(exp) || exp < Date.now()) return false;
-  const settings = getSettings();
   const expected = crypto
-    .createHmac('sha256', settings.sessionSecret)
+    .createHmac('sha256', sessionKey())
     .update(`${ver}.${expStr}`)
     .digest('hex');
   const a = Buffer.from(sig, 'hex');
@@ -86,7 +105,8 @@ export function parseCookies(cookieHeader = '') {
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) out[key] = decodeURIComponent(val);
+    // session token 只含英數與句點，不需解碼；decodeURIComponent 遇到壞的 % 會丟例外
+    if (key) out[key] = val;
   }
   return out;
 }

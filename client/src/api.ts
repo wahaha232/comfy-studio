@@ -10,7 +10,13 @@ import type {
   SystemStats,
   WorkflowField,
 } from './types';
-import { directApi, directMediaUrl, subscribeDirectRealtime } from './native/directComfy';
+import {
+  directApi,
+  directMediaNeedsFetch,
+  directMediaUrl,
+  fetchDirectMedia,
+  subscribeDirectRealtime,
+} from './native/directComfy';
 
 export const isNativeApp = Capacitor.isNativePlatform();
 export { subscribeDirectRealtime };
@@ -40,7 +46,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-export function mediaUrl(serverId: string, media: Pick<OutputMedia, 'filename' | 'subfolder' | 'type'>, download = false) {
+export function mediaUrl(serverId: string, media: Pick<OutputMedia, 'filename' | 'subfolder' | 'type'>) {
   if (isNativeApp) {
     return directMediaUrl(serverId, media);
   }
@@ -50,14 +56,28 @@ export function mediaUrl(serverId: string, media: Pick<OutputMedia, 'filename' |
     subfolder: media.subfolder || '',
     type: media.type || 'output',
   });
-  if (download) qs.set('download', '1');
   return `/api/comfy/view?${qs.toString()}`;
+}
+
+export function mediaNeedsFetch(serverId: string) {
+  return isNativeApp && directMediaNeedsFetch(serverId);
+}
+
+export async function fetchMedia(serverId: string, media: Pick<OutputMedia, 'filename' | 'subfolder' | 'type'>) {
+  const res = isNativeApp ? await fetchDirectMedia(serverId, media) : await fetch(mediaUrl(serverId, media));
+  if (!res.ok) throw new Error(`讀取檔案失敗 (HTTP ${res.status})`);
+  return res.blob();
 }
 
 export function wsEndpoint(serverId: string) {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}/ws/comfy?serverId=${encodeURIComponent(serverId)}`;
 }
+
+// 只有 App 直連模式才有的功能，網頁版介面不會顯示這些按鈕
+const nativeOnly = async (..._args: unknown[]): Promise<never> => {
+  throw new Error('此功能僅支援 Android App');
+};
 
 const webApi = {
   authStatus: () => request<{ enabled: boolean; authenticated: boolean; envLocked: boolean }>('/api/auth/status'),
@@ -119,10 +139,10 @@ const webApi = {
       { method: 'POST', body: JSON.stringify(payload) }
     ),
 
-  interrupt: (serverId: string) =>
+  interrupt: (serverId: string, promptId: string) =>
     request<{ ok: boolean }>('/api/comfy/interrupt', {
       method: 'POST',
-      body: JSON.stringify({ serverId }),
+      body: JSON.stringify({ serverId, promptId }),
     }),
   clearQueue: (serverId: string) =>
     request<{ ok: boolean }>('/api/comfy/queue/clear', {
@@ -168,15 +188,11 @@ const webApi = {
   deleteHistory: (id: string) =>
     request<{ ok: boolean }>(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  freeMemory: async (_serverId: string, _unloadModels = true) => ({ ok: true }),
-  getQueueDetails: async (_serverId: string) => ({ running: [], pending: [] }),
-  deleteQueueItem: async (_serverId: string, _promptId: string) => ({ ok: true }),
-  syncComfyHistory: async (_serverId: string, _maxItems = 30) => ({ added: 0, items: [] }),
-  scanLanForComfy: async (
-    subnetPrefix: string,
-    port = 8188,
-    onProgress?: (scanned: number, total: number, found: any[]) => void
-  ) => directApi.scanLanForComfy(subnetPrefix, port, onProgress),
+  freeMemory: nativeOnly,
+  getQueueDetails: nativeOnly,
+  deleteQueueItem: nativeOnly,
+  syncComfyHistory: nativeOnly,
+  scanLanForComfy: nativeOnly,
 };
 
 export const api = isNativeApp ? directApi : webApi;

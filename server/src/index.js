@@ -1,8 +1,10 @@
-import 'dotenv/config';
+import './env.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cookieParser from 'cookie-parser';
@@ -18,6 +20,7 @@ import {
   sanitizeServerForClient,
   saveCustomWorkflows,
   saveServers,
+  SECRET_MASK,
   updateHistoryItem,
 } from './store.js';
 import {
@@ -29,7 +32,7 @@ import {
   requireAuth,
   setAppPassword,
   setSessionCookie,
-  verifyPassword,
+  tryLogin,
 } from './auth.js';
 import {
   BUILTIN_TEMPLATES,
@@ -39,12 +42,12 @@ import {
 } from './workflowEngine.js';
 import {
   buildAuthHeaders,
+  cancelComfyJob,
   clearComfyQueue,
   getDemoAssetPath,
   getModels,
   getSystemStats,
   guessContentType,
-  interruptComfy,
   normalizeBaseUrl,
   queuePromptOnComfy,
   testConnection,
@@ -89,7 +92,11 @@ app.post('/api/auth/login', (req, res) => {
   if (!isAuthEnabled()) {
     return res.json({ ok: true, authenticated: true });
   }
-  if (!verifyPassword(password)) {
+  const result = tryLogin(password);
+  if (result === 'locked') {
+    return res.status(429).json({ error: '密碼錯誤次數過多，請 1 分鐘後再試' });
+  }
+  if (result !== 'ok') {
     return res.status(401).json({ error: '存取密碼不正確' });
   }
   setSessionCookie(res, createSessionToken());
@@ -184,8 +191,13 @@ app.put('/api/servers/:id', (req, res) => {
     url: nextUrl,
     authType: authType ?? existing.authType,
     authHeaderName: authHeaderName !== undefined ? String(authHeaderName).trim() : existing.authHeaderName,
-    authToken: authToken !== undefined && authToken !== '••••••••' ? String(authToken).trim() : existing.authToken,
-    extraHeaders: extraHeaders !== undefined ? extraHeaders : existing.extraHeaders,
+    authToken: authToken !== undefined && authToken !== SECRET_MASK ? String(authToken).trim() : existing.authToken,
+    extraHeaders:
+      extraHeaders !== undefined
+        ? Object.fromEntries(
+            Object.entries(extraHeaders || {}).map(([k, v]) => [k, v === SECRET_MASK ? existing.extraHeaders?.[k] : v])
+          )
+        : existing.extraHeaders,
     notes: notes !== undefined ? String(notes).trim() : existing.notes,
     isDefault: isDefault !== undefined ? Boolean(isDefault) : existing.isDefault,
   };
@@ -351,8 +363,9 @@ app.post('/api/comfy/interrupt', async (req, res) => {
     return res.json({ ok: true });
   }
   try {
-    const result = await interruptComfy(target);
-    res.json(result);
+    await cancelComfyJob(target, String(req.body?.promptId || ''));
+    await wsBridge.reconcileJobs();
+    res.json({ ok: true });
   } catch (err) {
     res.status(502).json({ error: err.message });
   }
@@ -365,8 +378,9 @@ app.post('/api/comfy/queue/clear', async (req, res) => {
     return res.json({ ok: true });
   }
   try {
-    const result = await clearComfyQueue(target);
-    res.json(result);
+    await clearComfyQueue(target);
+    await wsBridge.reconcileJobs();
+    res.json({ ok: true });
   } catch (err) {
     res.status(502).json({ error: err.message });
   }
@@ -374,37 +388,14 @@ app.post('/api/comfy/queue/clear', async (req, res) => {
 
 // Media proxy with Range support for smooth HTML5 video playback
 app.get('/api/comfy/view', async (req, res) => {
-  const { serverId, filename, subfolder = '', type = 'output', download } = req.query;
+  const { serverId, filename, subfolder = '', type = 'output' } = req.query;
   if (!filename) return res.status(400).json({ error: '缺少 filename 參數' });
 
   const target = getServerById(serverId);
-  const contentType = guessContentType(filename);
-
-  if (download === '1') {
-    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(String(filename))}"`);
-  }
 
   if (target.isDemo) {
-    const filePath = getDemoAssetPath(filename, type);
-    if (!fs.existsSync(filePath)) return res.status(404).end();
-    const stat = fs.statSync(filePath);
-    const range = req.headers.range;
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Accept-Ranges', 'bytes');
-
-    if (range) {
-      const [startStr, endStr] = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(startStr, 10) || 0;
-      const end = endStr ? Math.min(parseInt(endStr, 10), stat.size - 1) : stat.size - 1;
-      res.status(206);
-      res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
-      res.setHeader('Content-Length', end - start + 1);
-      fs.createReadStream(filePath, { start, end }).pipe(res);
-    } else {
-      res.setHeader('Content-Length', stat.size);
-      fs.createReadStream(filePath).pipe(res);
-    }
-    return;
+    // sendFile 內建 Range 處理；資料目錄可能位於 . 開頭的資料夾
+    return res.sendFile(getDemoAssetPath(filename, type), { dotfiles: 'allow' });
   }
 
   try {
@@ -423,7 +414,7 @@ app.get('/api/comfy/view', async (req, res) => {
     }
 
     res.status(upstream.status);
-    res.setHeader('Content-Type', upstream.headers.get('content-type') || contentType);
+    res.setHeader('Content-Type', upstream.headers.get('content-type') || guessContentType(filename));
     const acceptRanges = upstream.headers.get('accept-ranges');
     const contentRange = upstream.headers.get('content-range');
     const contentLength = upstream.headers.get('content-length');
@@ -432,14 +423,8 @@ app.get('/api/comfy/view', async (req, res) => {
     if (contentLength) res.setHeader('Content-Length', contentLength);
     res.setHeader('Cache-Control', 'private, max-age=3600');
 
-    const reader = upstream.body?.getReader();
-    if (!reader) return res.end();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      res.write(Buffer.from(value));
-    }
-    res.end();
+    if (!upstream.body) return res.end();
+    await pipeline(Readable.fromWeb(upstream.body), res);
   } catch (err) {
     if (!res.headersSent) {
       res.status(502).json({ error: `讀取媒體失敗: ${err.message}` });
@@ -568,6 +553,13 @@ if (fs.existsSync(CLIENT_DIST)) {
     res.sendFile(path.join(CLIENT_DIST, 'index.html'));
   });
 }
+
+// 上傳超過大小、JSON 格式錯誤等中介層錯誤，統一回 JSON 給前端顯示
+app.use((err, _req, res, next) => {
+  if (res.headersSent) return next(err);
+  const tooLarge = err.code === 'LIMIT_FILE_SIZE' || err.type === 'entity.too.large';
+  res.status(tooLarge ? 413 : err.status || 500).json({ error: tooLarge ? '檔案過大' : err.message });
+});
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`\n✨ ComfyStudio server listening on http://0.0.0.0:${PORT}`);

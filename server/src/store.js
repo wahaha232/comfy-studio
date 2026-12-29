@@ -110,12 +110,15 @@ export function getServerById(serverId) {
   return servers.find((s) => s.isDefault) || servers[0];
 }
 
+export const SECRET_MASK = '••••••••';
+
 export function sanitizeServerForClient(server) {
   if (!server) return null;
   return {
     ...server,
     hasAuthToken: Boolean(server.authToken),
-    authToken: server.authToken ? '••••••••' : '',
+    authToken: server.authToken ? SECRET_MASK : '',
+    extraHeaders: Object.fromEntries(Object.keys(server.extraHeaders || {}).map((k) => [k, SECRET_MASK])),
     hasExtraHeaders: Boolean(server.extraHeaders && Object.keys(server.extraHeaders).length > 0),
   };
 }

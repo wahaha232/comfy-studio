@@ -13,8 +13,8 @@ android {
     defaultConfig {
         applicationId "com.comfystudio.app"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode 2
+        versionName "1.1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -22,10 +22,22 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    // 金鑰只在 GitHub Actions 提供；沒有金鑰時 release 會是未簽章的 APK
+    def keystorePath = System.getenv('COMFY_KEYSTORE_FILE')
+    signingConfigs {
+        if (keystorePath) {
+            release {
+                storeFile file(keystorePath)
+                storePassword System.getenv('COMFY_STORE_PASSWORD')
+                keyAlias System.getenv('COMFY_KEY_ALIAS')
+                keyPassword System.getenv('COMFY_KEY_PASSWORD')
+            }
+        }
+    }
     buildTypes {
         release {
-            minifyEnabled true
-            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            minifyEnabled false
+            if (keystorePath) signingConfig signingConfigs.release
         }
     }
 }
