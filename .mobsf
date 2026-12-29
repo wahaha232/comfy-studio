@@ -1,0 +1,11 @@
+# mobsfscan 誤報／已評估項目忽略設定
+# 1. android_manifest_base_config_cleartext、android_manifest_usescleartext：
+#    本 App 的用途就是連線家裡區網的 ComfyUI，它只提供 http/ws，主機 IP 由使用者自行輸入，無法用網域白名單限制。
+#    外網使用建議走 Tailscale（通道加密）或 https 的 Cloudflare Tunnel。
+# 2. android_task_hijacking1、android_task_hijacking2：targetSdk 為 37（variables.gradle），系統已防禦 StrandHogg；
+#    mobsfscan 誤把 minSdk 26 當成 targetSdk。Manifest 另已宣告 taskAffinity=""。
+- ignore-rules:
+  - android_manifest_base_config_cleartext
+  - android_manifest_usescleartext
+  - android_task_hijacking1
+  - android_task_hijacking2

@@ -6,7 +6,7 @@
 
 - **直接輸入提示詞即生成**：開啟 App 即可在「創作工作室」選擇 **文生圖 / 圖生圖 / 文生影片 / 圖生影片**，輸入提示詞送出，家裡 PC 立刻開工。
 - **自訂 ComfyUI API Workflow 匯入**：支援匯入任何 ComfyUI `Save (API Format)` JSON，系統自動解析正向/負向提示詞、圖片上傳欄位、模型下拉選單、尺寸與種子碼，轉換為手機觸控友好的表單。
-- **WebSocket 即時進度與潛空間預覽**：透過後端 WebSocket 橋接，即時顯示目前執行節點、採樣步數進度條、即時預覽畫面與佇列數，隨時可中斷任務。
+- **WebSocket 即時進度與潛空間預覽**：即時顯示目前執行節點、採樣步數進度條、即時預覽畫面與佇列數，隨時可中斷任務。
 - **自動讀取家裡已安裝模型**：自動查詢 ComfyUI `/object_info`，動態填入 Checkpoint、UNET、LoRA、VAE、CLIP、Sampler 與 Scheduler 清單。
 - **後端安全代理（免設 CORS）**：支援區網 LAN、Tailscale VPN、Cloudflare Tunnel（含 Access Service Token / Bearer / Basic / Custom Header），並內建選用式 App 存取密碼保護。
 - **作品集與一鍵重製 (Remix)**：自動保存所有生成紀錄、完整參數與種子碼，支援圖片/影片播放、收藏、搜尋、下載原檔、一鍵套用歷史參數重新生成，以及將圖片一鍵送入「圖生圖」或「圖生影片」。
@@ -23,6 +23,12 @@
 2. 開啟手機上的 **ComfyStudio** → 進入 **「主機設定」**，可直接使用 **「區網自動偵測 ComfyUI」** 掃描同 Wi-Fi 主機，或手動填入區網 IP / Tailscale IP（`http://100.xx.xx.xx:8188`）。
 3. 即可直接從手機下指令生圖/生影片，並透過 WebSocket 即時追蹤進度與潛空間預覽！
 
+> **從 v1.0.0 更新**：v1.1.0 起改用專用正式金鑰簽章，必須先移除 v1.0.0 再安裝（App 內的主機設定、工作流與歷史會清空，家裡 PC 的檔案不受影響）；之後的版本可直接覆蓋更新。
+>
+> **App 直連的限制**：
+> - 主機需要驗證 header（Bearer／Basic／自訂／Cloudflare Access）時，無法使用 WebSocket，看不到逐步進度與預覽圖，但完成後約 8 秒內會自動取得結果。
+> - 完成通知要 App 仍在執行才會跳出；若被系統暫停，下次打開時會自動補回結果。
+
 ### 自行編譯 Android APK
 
 ```bash
@@ -37,6 +43,8 @@ cd android
 ---
 
 ## 快速啟動（網頁 / 後端代理模式）
+
+設定值（含 `APP_PASSWORD`）放在專案根目錄的 `.env`，範例見 `.env.example`。
 
 ### 方式一：本機 Node.js（Node 20+ / 22）
 
@@ -58,7 +66,17 @@ npm start
 docker compose up -d --build
 ```
 
+容器以一般使用者 (uid 1000) 執行；Linux 主機若 `./data` 是 root 建立的，請先執行 `sudo chown -R 1000:1000 data`。
+
 啟動後於區網手機瀏覽器開啟 `http://<家裡PC或NAS的IP>:3001` 即可使用。
+
+---
+
+## 測試與發版
+
+- 測試：`npm --prefix client test`、`npm --prefix server test`；端對端測試需要執行中的 ComfyUI：`COMFY_URL=http://127.0.0.1:8188 node client/test/e2e.ts`。
+- 推送任何分支，GitHub Actions 會自動測試（含真實 ComfyUI 與 Android 模擬器）並編譯 APK。
+- 發版：調高 `client/android/app/build.gradle` 的 `versionCode`／`versionName` 並推送，再執行 `gh workflow run release.yml -f publish=true -f notes="更新內容"`。
 
 ---
 

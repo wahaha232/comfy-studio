@@ -32,6 +32,7 @@ export function normalizeBaseUrl(url) {
 
 export function toWebSocketUrl(baseUrl, clientId) {
   const clean = normalizeBaseUrl(baseUrl);
+  // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- 家用區網的 ComfyUI 只有 http/ws；https 主機會用 wss
   const wsBase = clean.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
   return `${wsBase}/ws?clientId=${encodeURIComponent(clientId)}`;
 }

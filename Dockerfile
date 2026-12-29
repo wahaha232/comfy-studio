@@ -16,7 +16,9 @@ RUN npm --prefix server ci --omit=dev
 COPY server ./server
 COPY --from=builder /app/client/dist ./client/dist
 
+RUN mkdir -p /app/data && chown node:node /app/data
 VOLUME ["/app/data"]
 EXPOSE 3001
+USER node
 
 CMD ["node", "server/src/index.js"]
