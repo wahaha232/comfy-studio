@@ -156,7 +156,6 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
           sudo ip addr add 192.168.1.100/32 dev lo
-          curl -sf http://192.168.1.100:8188/system_stats > /dev/null
       - name: 安裝 APK 並連線真實 ComfyUI
         uses: reactivecircus/android-emulator-runner@v2
         with:

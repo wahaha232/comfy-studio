@@ -1,12 +1,50 @@
 """在模擬器安裝正式簽章的 APK，確認能啟動並透過原生 HTTP 讀寫真實 ComfyUI。
 
-App 預設主機是 192.168.1.100:8188，workflow 把這個 IP 掛在 runner 上指向 ComfyUI。
+App 預設主機是 192.168.1.100:8188，workflow 把這個 IP 掛在 runner 上，
+由這裡的代理轉給 127.0.0.1:8188 的 ComfyUI，並記錄每個請求的回應碼。
 """
 import glob
 import re
+import socket
 import subprocess
 import sys
+import threading
 import time
+
+seen = {}  # "POST /free" -> 回應碼
+
+
+def relay(client):
+    upstream = socket.create_connection(("127.0.0.1", 8188))
+    waiting = []
+
+    def pump(src, dst, pattern, record):
+        try:
+            while data := src.recv(65536):
+                if m := re.match(pattern, data):
+                    record(m.group(1).decode())
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (src, dst):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def answered(status):
+        if waiting:
+            seen[waiting.pop(0)] = status
+
+    threading.Thread(target=pump, args=(client, upstream, rb"((?:GET|POST) /\w*)", waiting.append), daemon=True).start()
+    pump(upstream, client, rb"HTTP/1\.1 (\d+)", answered)
+
+
+def serve():
+    listener = socket.create_server(("192.168.1.100", 8188))
+    while True:
+        threading.Thread(target=relay, args=(listener.accept()[0],), daemon=True).start()
 
 
 def adb(*args):
@@ -16,6 +54,15 @@ def adb(*args):
 def screen():
     adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
     return adb("shell", "cat", "/sdcard/ui.xml")
+
+
+def expect(request, status):
+    end = time.time() + 20
+    while seen.get(request) != status:
+        if time.time() > end:
+            fail(f"{request} 回應 {seen.get(request)}，應為 {status}；全部：{seen}")
+        time.sleep(0.5)
+    print("OK", request, status, flush=True)
 
 
 def fail(message):
@@ -47,6 +94,7 @@ def tap(point):
     adb("shell", "input", "tap", str(point[0]), str(point[1]))
 
 
+threading.Thread(target=serve, daemon=True).start()
 apk = glob.glob("dist/*.apk")[0]
 print(adb("install", "-r", apk))
 adb("shell", "pm", "grant", "com.comfystudio.app", "android.permission.POST_NOTIFICATIONS")
@@ -55,6 +103,8 @@ wait_for("文生圖", 90)
 tap(wait_for("主機設定"))
 wait_for("ComfyUI 版本", 120, scroll=True)  # 原生 GET /system_stats 成功才會出現
 tap(wait_for("一鍵釋放 VRAM", scroll=True))
-wait_for("已通知家裡 ComfyUI", 20)  # 原生 POST /free 成功才會出現
+expect("POST /free", "200")
+expect("GET /object_info", "200")
+expect("GET /ws", "101")
 if not adb("shell", "pidof", "com.comfystudio.app").strip():
     fail("App 已當掉")
